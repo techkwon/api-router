@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, TurnStepResult, TurnUsage } from 'claude-code'
 
-import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, RouteMode, Weekly } from '../types'
+import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, RouteMode, Weekly, WorkerRun } from '../types'
 import { ICONS, type IconName, gifSvg } from './icons'
 
 const weekly = atom({ plugin: 'api-router', key: 'weekly' } as const, null as Weekly)
@@ -48,6 +48,9 @@ const bandOrder = (routing: boolean): BandItem[] => ['switch', ...bandFigures(ro
 const promoBase = atom({ plugin: 'api-router', key: 'promoBase' } as const, { amount: 0, at: 0, batchAt: 0 } as PromoBase)
 const mainRoute = atom({ plugin: 'api-router', key: 'mainRoute' } as const, 'auto' as 'auto' | 'on' | 'off')
 const balanceEdit = atom({ plugin: 'api-router', key: 'balanceEdit' } as const, false)
+/** Which dashboard sections show their full cards (default: only the summary line). */
+type DashSection = 'usage' | 'credit' | 'route' | 'settings'
+const dashOpen = atom({ plugin: 'api-router', key: 'dashOpen' } as const, { usage: false, credit: false, route: false, settings: false } as Record<DashSection, boolean>)
 
 
 const DASH = 'api-router'
@@ -555,6 +558,36 @@ function workerMessages(msgs: readonly { role: string; content: readonly unknown
 }
 
 const workerIds = new Set<string>()
+// The api-worker agents running now, by agentId: what the band's chip and the status line read.
+const workers = atom({ plugin: 'api-router', key: 'workers' } as const, {} as Record<string, WorkerRun>)
+const clip = (s: string, n: number) => {
+  const chars = [...s.replace(/\s+/g, ' ').trim()]
+  return chars.length > n ? `${chars.slice(0, n - 1).join('')}…` : chars.join('')
+}
+// The chip's words at three lengths: full, without the description, and the bare step count.
+// Running runs lead; once none runs, finished ones stay as a ✅ chip for WORKER_LINGER_MS.
+const workerTexts = (rec: Record<string, WorkerRun>) => {
+  const all = Object.values(rec)
+  if (!all.length) return null
+  const running = all.filter(r => r.doneAt === undefined)
+  const done = running.length === 0
+  const runs = done ? all : running
+  const steps = runs.reduce((a, r) => a + r.steps, 0)
+  const tail = `${steps}단계 · ~${usd(runs.reduce((a, r) => a + r.cost, 0))}`
+  const head = done ? '✅ api-worker 끝' : runs.length > 1 ? `🛠 api-worker ${runs.length}개 작업 중` : '🛠 api-worker 작업 중'
+  const mid = `${head} · ${tail}`
+  const desc = runs.length === 1 ? clip(runs[0]!.description, 20) : ''
+  const long = desc ? `${head} · ${desc} · ${tail}` : mid
+  return { long, mid, short: done ? '✅ api-worker 끝' : `🛠 api-worker ${steps}단계`, steps, tail, done }
+}
+const WORKER_LINGER_MS = 5000
+// Written from event hooks only (spawn, step, complete), never from a render.
+async function setWorkers($: EngineInterface, change: (cur: Record<string, WorkerRun>) => Record<string, WorkerRun>) {
+  const nextRec = change(await read($, workers))
+  await update($, workers, () => nextRec)
+  $.ui.status(workerTexts(nextRec)?.mid)
+  return nextRec
+}
 async function isWorker($: EngineInterface, agentId: string) {
   if (workerIds.has(agentId)) return true
   try {
@@ -750,7 +783,7 @@ const levelRule = (l: Level3, d: Delegate) =>
     ? 'Routing level 1 (light): send only large text work (many items, long summaries or drafts) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. Do everything else here; use api-worker only when the person asks. '
     : l === 2
       ? 'Routing level 2 (normal): send self-contained text work (summaries, several items, long drafts that need no tools or files) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. ' + delegateRule(d) + 'This covers multi-step tool work that a written brief can carry. '
-      : 'Routing level 3 (maximum): send every piece of work that can be done from a written brief to the API, small ones too: text work through mcp__api-router__api_batch_submit (or mcp__api-router__api_ask when it is needed now), tool work to api-worker. ' + delegateRule(d) + 'Here you only talk with the person, decide, brief, and check what comes back. '
+      : 'Routing level 3 (maximum, operator mode): you are the operator. Do not write or edit code, tests or documents yourself, however small the change: hand every piece of execution to the api-router:api-worker subagent with a self-contained brief (absolute paths, exact changes, how to verify), and send pure text work to mcp__api-router__api_batch_submit (or mcp__api-router__api_ask when needed now). ' + delegateRule(d) + 'Every Agent tool call goes to subagent_type api-router:api-worker, never to Explore, general-purpose, Plan or any other agent type, including searches and reviews. Here you only decide, write briefs, and check what comes back (read the diff, read test output). Before any Edit or Write, turn it into a brief for api-worker instead. '
 
 async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) {
   const all: Record<string, { percentUsed: number; resetsAt?: string }> = { ...(await read($, limits)) }
@@ -916,6 +949,10 @@ async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
 
 async function toggleBalanceEdit($: EngineInterface) {
   await update($, balanceEdit, v => !v)
+}
+
+async function toggleDashSection($: EngineInterface, id: DashSection) {
+  await update($, dashOpen, cur => ({ ...cur, [id]: !cur[id] }))
 }
 
 async function toggleBandItem($: EngineInterface, id: BandItem) {
@@ -1136,8 +1173,29 @@ export const register: Register = (on, options) => {
 
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
-    if (e.subagentType.endsWith(`:${WORKER}`) && r.agentId) workerIds.add(r.agentId)
+    if (e.subagentType.endsWith(`:${WORKER}`) && r.agentId) {
+      const id = r.agentId
+      workerIds.add(id)
+      const startedAt = await $.clock.now()
+      await setWorkers($, cur => ({ ...cur, [id]: { description: e.description || WORKER, steps: 0, cost: 0, startedAt } }))
+    }
     return r
+  })
+
+  // A worker's answer is its own turn.complete: its chip leaves and one line says what it came to.
+  on('turn.complete', async ($, e, next) => {
+    const id = e.agentId
+    const run = id ? (await read($, workers))[id] : undefined
+    if (id && run) {
+      // Keep it on the band as finished for a few seconds, then drop it.
+      const at = await $.clock.now()
+      await setWorkers($, cur => (cur[id] ? { ...cur, [id]: { ...cur[id]!, doneAt: at } } : cur))
+      $.ui.toast(`api-worker 끝: ${run.steps}단계 · ~${usd(run.cost)}`)
+      $.clock.after(WORKER_LINGER_MS, () => {
+        void setWorkers($, cur => Object.fromEntries(Object.entries(cur).filter(([k]) => k !== id)))
+      })
+    }
+    return next(e)
   })
 
   // Steps answered here from the API, so no request goes out on the subscription:
@@ -1189,7 +1247,16 @@ export const register: Register = (on, options) => {
     } catch (err) {
       return yield* fail(err instanceof Error ? err.message : String(err))
     }
-    await addSpent($, 'ask', costOf(model, m.usage, 1))
+    const stepCost = costOf(model, m.usage, 1)
+    await addSpent($, 'ask', stepCost)
+    if (worker && e.agentId) {
+      const id = e.agentId
+      const startedAt = await $.clock.now()
+      await setWorkers($, cur => {
+        const was = cur[id] ?? { description: WORKER, steps: 0, cost: 0, startedAt }
+        return { ...cur, [id]: { ...was, steps: was.steps + 1, cost: was.cost + stepCost } }
+      })
+    }
     const thoughts = m.content.filter(b => b.type === 'thinking' || b.type === 'redacted_thinking')
     const firstTool = m.content.find(b => b.type === 'tool_use')
     if (thoughts.length && firstTool) {
@@ -1463,6 +1530,20 @@ export const register: Register = (on, options) => {
       used += cost[id]
       on_.add(id)
     }
+    // The api-worker chip comes next, ahead of every figure: its short form is always drawn
+    // while a worker runs, and it widens first when the row has the room.
+    const work = workerTexts(await read($, workers))
+    const chipCost = (s: string) => cellWidth(s) + 4
+    let workText = ''
+    if (work) {
+      workText = work.short
+      used += chipCost(work.short)
+      for (const longer of [work.long, work.mid]) {
+        if (!take(chipCost(longer) - chipCost(work.short))) continue
+        workText = longer
+        break
+      }
+    }
     for (const id of worth) if (!on_.has(id) && shown(id) && take(cost[id])) on_.add(id)
     const has = (id: BandItem) => on_.has(id)
     // Extras widen what is already there, in the same spirit: the mode's own figures first.
@@ -1563,6 +1644,13 @@ export const register: Register = (on, options) => {
             {showAuto ? <Text color="inactive">{longAuto ? autoLong : autoShort}</Text> : null}
           </Box>
         ) : null}
+        {work ? (
+          <Box key="band-workers" flexShrink={0} paddingX={1} backgroundColor={work.done ? SKY : MINT}>
+            <Text color={INK} weight="bold">
+              {workText}
+            </Text>
+          </Box>
+        ) : null}
         {figs.map(figure)}
         {!has('routing') ? null : routing ? (
           <Box flexShrink={0} paddingX={1} backgroundColor={fresh ? PINK : BUTTER}>
@@ -1651,6 +1739,7 @@ export const register: Register = (on, options) => {
     const loadedBal = await read($, balance)
     const bal = loadedBal.at === 0 && loadedBal.amount === 0 ? defaultBalance(cfg) : loadedBal
     const editingBalance = await read($, balanceEdit)
+    const open = await read($, dashOpen)
     const sinceSpent = Math.max(0, purchasedSpent(promoAt, spent, asked) - bal.spentAt)
     const balDate = bal.at ? `${String(kst(bal.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(bal.at).getUTCDate()).padStart(2, '0')}` : '?'
 
@@ -1728,7 +1817,7 @@ export const register: Register = (on, options) => {
     const usageCard = (
       <Box key="card-usage" flexDirection="column" borderStyle="round" borderColor={MINT} paddingX={2}>
           {head('dashboard', '📈', '구독 사용량 한눈에')}
-          {usageWins.map(x => (
+          {(open.usage ? usageWins : usageWins.slice(0, 2)).map(x => (
             <Box key={`win-${x.id}`} flexDirection="row" gap={1} alignItems="center">
               <Box width={14} flexShrink={0}>
                 <Text weight="semibold">{`${x.icon} ${x.label}`}</Text>
@@ -1759,9 +1848,9 @@ export const register: Register = (on, options) => {
             </Text>
           </Box>
           {gauge(Box, bal.amount > 0 ? credit.left / bal.amount : 0, G, SKY)}
-          <Text color="inactive">{`콘솔 잔액 ${usd(bal.amount)} (${balDate} 확인) − 그 뒤 쓴 돈 ~${usd(sinceSpent)} · 추정`}</Text>
-          {promoBudget > 0 ? <Text color="inactive">{`💗 프로모 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} · 배치는 프로모부터 써요`}</Text> : null}
-          {editingBalance ? (
+          {open.credit ? <Text color="inactive">{`콘솔 잔액 ${usd(bal.amount)} (${balDate} 확인) − 그 뒤 쓴 돈 ~${usd(sinceSpent)} · 추정`}</Text> : null}
+          {open.credit && promoBudget > 0 ? <Text color="inactive">{`💗 프로모 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} · 배치는 프로모부터 써요`}</Text> : null}
+          {!open.credit ? null : editingBalance ? (
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text>구매 크레딧 $</Text>
               <Input key="balance" label="구매 크레딧" placeholder="50.00" submitLabel="저장" autoFocus onSubmit={value => setBalance($, cfg, value)} />
@@ -1807,6 +1896,21 @@ export const register: Register = (on, options) => {
         </Box>
     )
 
+    // A section's title row: its one summary line with the big numbers, and a Button that opens the full cards.
+    const SECTION_KEY: Record<DashSection, string> = { usage: 'u', credit: 'g', route: 'o', settings: 's' }
+    const sectionRow = (id: DashSection, title: string, summary: string) => (
+      <Box key={`row-${id}`} flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+        <Text weight="bold" color="inactive">{title}</Text>
+        <Text weight="bold">{summary}</Text>
+        <Button key={`sec-${id}`} label={`${open[id] ? '접기 ▴' : '자세히 ▾'} (${SECTION_KEY[id]})`} hotkey={SECTION_KEY[id]} dimColor={!open[id]} onPress={() => toggleDashSection($, id)} />
+      </Box>
+    )
+    const pctOf = (id: string) => {
+      const r = usageWins.find(x => x.id === id)?.reading
+      return r ? `${r.percentUsed}%` : '–'
+    }
+    const MODE_LABEL: Record<RouteMode, string> = { auto: '자동', on: '항상 API', off: '끄기' }
+
     return (
       <Box flexDirection="column" gap={1} padding={1}>
         <Box flexDirection="column" borderStyle="round" borderColor={LEVEL_FILL[level]} paddingX={2} paddingY={1}>
@@ -1817,7 +1921,7 @@ export const register: Register = (on, options) => {
                 {routing ? `💳 API 남은 돈 ~${usd(left + credit.left)}` : `${LEVEL_EMOJI[level]} ${hello}`}
               </Text>
               <Text color={routing ? 'inactive' : gap <= 0 && w ? 'error' : 'inactive'}>
-                {routing ? `${promoBudget > 0 ? `프로모 ~${usd(left)} 먼저 · ` : ''}구매 크레딧 ~${usd(credit.left)} · ${hello}` : sub}
+                {routing ? `${promoBudget > 0 ? `프로모 ~${usd(left)} 먼저 · ` : ''}구매 크레딧 ~${usd(credit.left)} · ${hello}` : `${sub} · 💳 API 남은 돈 ~${usd(left + credit.left)}`}
               </Text>
             </Box>
           </Box>
@@ -1832,32 +1936,7 @@ export const register: Register = (on, options) => {
               <Button key="switch-auto" label="🤖 자동으로" dimColor onPress={() => setMode($, 'auto')} />
             ) : null}
           </Box>
-          <Text color="inactive">{m === 'auto' ? '🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요' : '✋ 손으로 고정됨 · 자동으로 돌아가려면 1'}</Text>
-          <Text color={m === 'auto' ? 'claude' : 'inactive'}>{`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`}</Text>
-          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-            <Text>📶 ON일 때 보낼 양</Text>
-            {([1, 2, 3] as const).map(l =>
-              lv === l ? (
-                <Button key={`level-${l}`} label={`✓ ${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} variant="primary" onPress={() => setLevel($, l)} />
-              ) : (
-                <Button key={`level-${l}`} label={`${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} dimColor onPress={() => setLevel($, l)} />
-              ),
-            )}
-          </Box>
-          <Text color="inactive">{`📶 ${lv} ${STEP_LABEL[lv]}: ${STEP_HINT[lv]}`}</Text>
-          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-            <Text>🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로</Text>
-            {(['ask', 'auto', 'off'] as const).map((d, i) =>
-              dg === d ? (
-                <Button key={`delegate-${d}`} label={`✓ ${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} variant="primary" onPress={() => setDelegate($, d)} />
-              ) : (
-                <Button key={`delegate-${d}`} label={`${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} dimColor onPress={() => setDelegate($, d)} />
-              ),
-            )}
-          </Box>
         </Box>
-
-        {routing ? [creditCard, ...(promoBudget > 0 ? [promoCard] : []), usageCard] : [usageCard, creditCard]}
 
         {needKey ? (
           <Box flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
@@ -1888,6 +1967,10 @@ export const register: Register = (on, options) => {
           </Box>
         ) : null}
 
+        {sectionRow('usage', '① 구독 사용량', `5시간 ${pctOf('five_hour')} · 주간 ${pctOf('seven_day')}`)}
+        {usageCard}
+
+        {open.usage ? (
         <Box flexDirection="column" borderStyle="round" borderColor={LEVEL_FILL[level]} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
             {head('weekly', LEVEL_EMOJI[level], '주간 구독 사용량')}
@@ -1909,17 +1992,14 @@ export const register: Register = (on, options) => {
             </Box>
           )}
           {until ? <Text color="inactive">{`⏰ ${until} 초기화${clock ? ` (${clock})` : ''}`}</Text> : null}
-          <Box flexDirection="row" gap={1} alignItems="center">
-            <Text color="inactive">전환 기준</Text>
-            <Button key="th-down" label="−5 (m)" hotkey="m" onPress={() => bumpThreshold($, cfg, -5)} />
-            <Text weight="bold" tabular>{`${threshold}%`}</Text>
-            <Button key="th-up" label="+5 (p)" hotkey="p" onPress={() => bumpThreshold($, cfg, 5)} />
-            <Text color="inactive">(50–95)</Text>
-          </Box>
         </Box>
+        ) : null}
 
-        {routing || promoBudget <= 0 ? null : promoCard}
+        {sectionRow('credit', '② 남은 API 크레딧', `~${usd(left + credit.left)}${promoBudget > 0 ? ` · 프로모 ~${usd(left)}` : ''}`)}
+        {creditCard}
+        {open.credit && promoBudget > 0 ? promoCard : null}
 
+        {sectionRow('route', '③ 라우팅 (API로 보낸 일)', `7일 지출 ~${usd(week)}`)}
         <Box flexDirection="column" borderStyle="round" borderColor={SKY} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
             {head('dashboard', '📊', '최근 7일 API 지출')}
@@ -1946,9 +2026,10 @@ export const register: Register = (on, options) => {
               </Box>
             )
           })}
-          <Text color="inactive">{`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`}</Text>
+          {open.route ? <Text color="inactive">{`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`}</Text> : null}
         </Box>
 
+        {open.route ? (
         <Box flexDirection="column" borderStyle="round" borderColor={MINT} paddingX={2}>
           {head('routing', '🚀', '라우팅 요약')}
           <Box flexDirection="row" gap={2}>
@@ -1970,24 +2051,14 @@ export const register: Register = (on, options) => {
           ) : null}
           <Text color="inactive">{`아낀 돈 = 정가 대비 배치 반값 기준 · 즉시 호출 ~${usd(asked)} · 실제 청구는 콘솔 기준 (모두 추정)`}</Text>
         </Box>
+        ) : null}
 
-        <Box flexDirection="column" borderStyle="round" borderColor={PEACH} paddingX={2}>
-          {head('dashboard', '🧩', '채팅창 위 띠에 보일 항목')}
-          <Text color="inactive">띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요</Text>
-          <Box flexDirection="row" gap={1} flexWrap="wrap">
-            {bandOrder(routing).map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
-              bandOff[item.id] ? (
-                <Button key={`band-${item.id}`} label={`○ ${item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
-              ) : (
-                <Button key={`band-${item.id}`} label={`✓ ${item.label}`} variant="primary" onPress={() => toggleBandItem($, item.id)} />
-              ),
-            )}
-          </Box>
-        </Box>
-
+        {sectionRow('settings', '④ 설정', `${MODE_LABEL[m]} · ${lv} ${STEP_LABEL[lv]} · ${DELEGATE_LABEL[dg]}`)}
+        {open.settings ? (
+        <Box key="settings-cards" flexDirection="column" gap={1}>
         <Box flexDirection="column" borderStyle="round" borderColor={LAVENDER} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="center">
-            {head('apion', '🎛', '모드')}
+            {head('apion', '🎛', 'API로 보내기 설정')}
             {m === 'auto' ? (
               <Button key="auto" label="자동 (1)" hotkey="1" variant="primary" onPress={() => setMode($, 'auto')} />
             ) : (
@@ -2011,6 +2082,50 @@ export const register: Register = (on, options) => {
                 ? '항상 API: 주간 사용량과 상관없이 무거운 글 작업을 API로 보내요'
                 : '끄기: 모든 작업을 구독으로만 해요'}
           </Text>
+          <Box flexDirection="row" gap={1} alignItems="center">
+            <Text color="inactive">🤖 자동 전환 기준(주간 사용)</Text>
+            <Button key="th-down" label="−5 (m)" hotkey="m" onPress={() => bumpThreshold($, cfg, -5)} />
+            <Text weight="bold" tabular>{`${threshold}%`}</Text>
+            <Button key="th-up" label="+5 (p)" hotkey="p" onPress={() => bumpThreshold($, cfg, 5)} />
+            <Text color="inactive">(50–95)</Text>
+          </Box>
+          <Text color="inactive">{m === 'auto' ? '🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요' : '✋ 손으로 고정됨 · 자동으로 돌아가려면 1'}</Text>
+          <Text color={m === 'auto' ? 'claude' : 'inactive'}>{`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`}</Text>
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+            <Text>📶 ON일 때 보낼 양</Text>
+            {([1, 2, 3] as const).map(l =>
+              lv === l ? (
+                <Button key={`level-${l}`} label={`✓ ${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} variant="primary" onPress={() => setLevel($, l)} />
+              ) : (
+                <Button key={`level-${l}`} label={`${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} dimColor onPress={() => setLevel($, l)} />
+              ),
+            )}
+          </Box>
+          <Text color="inactive">{`📶 ${lv} ${STEP_LABEL[lv]}: ${STEP_HINT[lv]}`}</Text>
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+            <Text>🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로</Text>
+            {(['ask', 'auto', 'off'] as const).map((d, i) =>
+              dg === d ? (
+                <Button key={`delegate-${d}`} label={`✓ ${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} variant="primary" onPress={() => setDelegate($, d)} />
+              ) : (
+                <Button key={`delegate-${d}`} label={`${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} dimColor onPress={() => setDelegate($, d)} />
+              ),
+            )}
+          </Box>
+        </Box>
+
+        <Box flexDirection="column" borderStyle="round" borderColor={PEACH} paddingX={2}>
+          {head('dashboard', '🧩', '채팅창 위 띠에 보일 항목')}
+          <Text color="inactive">띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요</Text>
+          <Box flexDirection="row" gap={1} flexWrap="wrap">
+            {bandOrder(routing).map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
+              bandOff[item.id] ? (
+                <Button key={`band-${item.id}`} label={`○ ${item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
+              ) : (
+                <Button key={`band-${item.id}`} label={`✓ ${item.label}`} variant="primary" onPress={() => toggleBandItem($, item.id)} />
+              ),
+            )}
+          </Box>
         </Box>
 
         {needKey ? null : (
@@ -2028,6 +2143,8 @@ export const register: Register = (on, options) => {
             </Box>
           </Box>
         )}
+        </Box>
+        ) : null}
       </Box>
     )
   })

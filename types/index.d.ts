@@ -18,6 +18,9 @@ export type Balance = { amount: number; at: number; spentAt: number; src?: strin
 /** The promo credit the person last read off the console, and the batch spend at that moment. */
 export type PromoBase = { amount: number; at: number; batchAt: number; src?: string }
 
+/** One running api-worker agent: its task, the steps answered from the API so far and what they cost. */
+export type WorkerRun = { description: string; steps: number; cost: number; startedAt: number; doneAt?: number }
+
 declare module 'claude-code' {
   interface PluginState {
     'api-router': {
@@ -45,12 +48,16 @@ declare module 'claude-code' {
       bandHidden: Partial<Record<BandItem, boolean>>
       /** Whether the dashboard's balance field is open. */
       balanceEdit: boolean
+      /** Which dashboard sections show their full cards; each starts folded to one summary line. */
+      dashOpen: Record<'usage' | 'credit' | 'route' | 'settings', boolean>
       /** This session's main-conversation route: auto (API once the plan is used up), on, off. */
       mainRoute: 'auto' | 'on' | 'off'
       /** Override of the delegate option (ask, auto, off); null uses the option. */
       delegate: 'ask' | 'auto' | 'off' | null
       /** Override of the routeLevel option (1 light, 2 normal, 3 maximum); null uses the option. */
       routeLevel: 1 | 2 | 3 | null
+      /** The api-worker agents running now, by agentId (the band's chip and the status line read it). */
+      workers: Record<string, WorkerRun>
     }
   }
 }

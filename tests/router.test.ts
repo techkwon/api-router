@@ -65,6 +65,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
     // First run (no key): the onboarding card leads with the key Button.
     expect(await dash.find({ type: 'Button', key: 'key' })).toBeDefined()
     expect(await dash.find({ type: 'Text', text: /시작하기/ })).toBeDefined()
+    await dash.press({ key: 'sec-route' })
+    await dash.press({ key: 'sec-settings' })
     expect(await dash.find({ type: 'Text', text: /최근 7일 API 지출/ })).toBeDefined()
     expect((await dash.findAll({ type: 'Button' })).length).toBeGreaterThanOrEqual(6)
     await dash.unmount()
@@ -131,6 +133,8 @@ test('the dashboard changes the weekly threshold in steps of 5, within 50-95', a
   const status = async () =>
     String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
   expect(await status()).toContain('threshold 80%')
+  await dash.press({ key: 'sec-usage' })
+  await dash.press({ key: 'sec-settings' })
   await dash.press({ key: 'th-up' })
   expect(await status()).toContain('threshold 85%')
   expect(await dash.find({ type: 'Text', text: /전환 기준 85%/ })).toBeDefined()
@@ -246,6 +250,7 @@ test('remaining credit shows on the band and can be set from the dashboard', { o
     requestId: 'api-router',
   } as never)
   expect(await dash.find({ type: 'Text', text: /남은 API 크레딧/ })).toBeDefined()
+  await dash.press({ key: 'sec-credit' })
   await dash.press({ key: 'balance-edit' })
   await dash.input({ key: 'balance', text: '$42.00' } as never)
   expect(await dash.find({ type: 'Text', text: /~\$42\.00/ })).toBeDefined()
@@ -263,6 +268,8 @@ for (const surface of ['terminal', 'desktop'] as const) {
       requestId: 'api-router',
     } as never)
     expect(await dash.find({ type: 'Text', text: surface === 'terminal' ? /● 대기/ : /^대기$/ })).toBeDefined()
+    await dash.press({ key: 'sec-usage' })
+    await dash.press({ key: 'sec-settings' })
     expect(await dash.find({ type: 'Text', text: /남은 양이 20% 이하/ })).toBeDefined()
     expect(await dash.find({ type: 'Text', text: /구독 사용량 한눈에/ })).toBeDefined()
     expect(await dash.find({ type: 'Text', text: /5시간/ })).toBeDefined()
@@ -289,6 +296,7 @@ test('the dashboard chooses which items the band shows', async ($, on) => {
     plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt',
     props: { hasSurvey: false, bodyColumns: 160 },
   } as never)
+  await dash.press({ key: 'sec-settings' })
   let b = await band()
   expect(await b.find({ type: 'Button', key: 'band-switch' })).toBeDefined()
   expect(await b.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
@@ -394,6 +402,7 @@ test('console figures set both baselines, and setting one leaves the other', { o
     props: { title: 'API 라우터', isFocused: true, bodyColumns: 120, placement: 'dock' },
     requestId: 'api-router',
   } as never)
+  await dash.press({ key: 'sec-credit' })
   expect(JSON.stringify(await dash.drawn())).toContain('콘솔 $80.00 (12/04)')
   await dash.unmount()
 })
@@ -458,6 +467,8 @@ test('routing level changes how much the routing note sends to the API', async (
   expect(await note()).toContain('Routing level 1')
   await $.command.run({ command: 'api-router', args: 'level 3' } as never)
   expect(await note()).toContain('Routing level 3')
+  expect(await note()).toContain('operator mode')
+  expect(await note()).toContain('never to Explore')
   const r = await $.command.run({ command: 'api-router', args: 'status' } as never)
   expect(JSON.stringify(r)).toContain('routing level: 3')
   const dash = await $.ui.mount({
@@ -465,7 +476,132 @@ test('routing level changes how much the routing note sends to the API', async (
     props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
     requestId: 'api-router',
   } as never)
+  await dash.press({ key: 'sec-settings' })
   await dash.press({ key: 'level-2' })
   expect(await note()).toContain('Routing level 2')
+  await dash.unmount()
+})
+
+test('a running api-worker shows as a chip on the band, then as finished for 5 seconds', async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'worker-1' }))
+  on('turn.complete', () => ({ text: 'done' }))
+  // What the mod said on the status line and in toasts, as the engine was handed it.
+  const said: string[] = []
+  on('ui.status', (_$: unknown, e: { text?: string }) => (said.push(`status ${e.text ?? '(cleared)'}`), { value: undefined }))
+  on('ui.toast', (_$: unknown, e: { text?: string }) => (said.push(`toast ${e.text ?? ''}`), { value: undefined }))
+  const mount = () =>
+    $.ui.mount({
+      plugin: 'api-router',
+      surface: 'desktop',
+      component: 'AbovePrompt',
+      props: { hasSurvey: false, bodyColumns: 140 },
+    } as never)
+
+  let band = await mount()
+  expect(JSON.stringify(await band.drawn())).not.toMatch(/api-worker/)
+  await band.unmount()
+
+  await $.agent.spawn({ prompt: 'Count the files.', description: '파일 세기', subagentType: 'api-router:api-worker' } as never)
+  band = await mount()
+  expect(JSON.stringify(await band.drawn())).toMatch(/api-worker/)
+  expect(await band.find({ type: 'Text', text: /api-worker 작업 중 · 파일 세기 · 0단계/ })).toBeDefined()
+  // The controls stay where they were.
+  expect(await band.find({ type: 'Button', key: 'band-switch' })).toBeDefined()
+  expect(await band.find({ type: 'Button', key: 'band-key' })).toBeDefined()
+  await band.unmount()
+
+  // Narrow: the chip keeps its short form.
+  const narrow = await $.ui.mount({
+    plugin: 'api-router',
+    surface: 'desktop',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, bodyColumns: 30 },
+  } as never)
+  expect(await narrow.find({ type: 'Text', text: /^🛠 api-worker 0단계$/ })).toBeDefined()
+  await narrow.unmount()
+
+  const done = await $.turn.complete({ answer: 'done', durationMs: 10, isAborted: false, turnId: 't1', agentId: 'worker-1', reason: 'end_turn' } as never)
+  expect((done as { text: string }).text).toBe('done')
+  band = await mount()
+  expect(await band.find({ type: 'Text', text: /✅ api-worker 끝/ })).toBeDefined()
+  await band.unmount()
+  // Still there just before 5 seconds, gone once they pass.
+  await clock.advance(4900)
+  band = await mount()
+  expect(await band.find({ type: 'Text', text: /✅ api-worker 끝/ })).toBeDefined()
+  await band.unmount()
+  await clock.advance(200)
+  expect(said).toEqual([
+    'status 🛠 api-worker 작업 중 · 0단계 · ~$0.00',
+    'status ✅ api-worker 끝 · 0단계 · ~$0.00',
+    'toast api-worker 끝: 0단계 · ~$0.00',
+    'status (cleared)',
+  ])
+  band = await mount()
+  expect(JSON.stringify(await band.drawn())).not.toMatch(/api-worker/)
+  await band.unmount()
+})
+
+test('the dashboard reads usage, then credit, then routing, with the settings last', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  for (const arg of ['off', 'on']) {
+    await $.command.run({ command: 'api-router', args: arg } as never)
+    const dash = await $.ui.mount({
+      plugin: 'api-router', surface: 'desktop', component: 'Pane',
+      props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+      requestId: 'api-router',
+    } as never)
+    // The open state is an atom, so the second round starts with every section already open.
+    if (arg === 'off') for (const id of ['usage', 'credit', 'route', 'settings']) await dash.press({ key: `sec-${id}` })
+    const txt = JSON.stringify(await dash.drawn())
+    const at = (s: string) => txt.indexOf(s)
+    for (const s of ['① 구독 사용량', '② 남은 API 크레딧', '③ 라우팅', '④ 설정']) expect(at(s)).toBeGreaterThan(-1)
+    expect(at('① 구독 사용량')).toBeLessThan(at('② 남은 API 크레딧'))
+    expect(at('② 남은 API 크레딧')).toBeLessThan(at('③ 라우팅'))
+    expect(at('③ 라우팅')).toBeLessThan(at('④ 설정'))
+    // The settings rows sit under ④, not in the top card.
+    expect(at('ON일 때 보낼 양')).toBeGreaterThan(at('④ 설정'))
+    expect(at('자동 전환 기준')).toBeGreaterThan(at('④ 설정'))
+    if (arg === 'off') expect(txt).toContain('API 남은 돈')
+    await dash.unmount()
+  }
+})
+
+test('folded sections keep one graph and a summary line; the button opens and folds the details', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+    requestId: 'api-router',
+  } as never)
+  const has = async (text: RegExp) => (await dash.find({ type: 'Text', text })) !== undefined
+  // Folded by default: summary lines and one graph per section are there, the details are not.
+  expect(await has(/5시간 – · 주간 –/)).toBe(true)
+  expect(await has(/⏱ 5시간/)).toBe(true)
+  expect(await has(/최근 7일 API 지출/)).toBe(true)
+  expect(await has(/남은 API 크레딧/)).toBe(true)
+  expect(await has(/Fable 주간/)).toBe(false)
+  expect(await has(/7일 합계/)).toBe(false)
+  expect(await has(/콘솔 잔액/)).toBe(false)
+  expect(await has(/ON일 때 보낼 양/)).toBe(false)
+  expect(await dash.find({ type: 'Button', key: 'sec-usage' })).toBeDefined()
+  await dash.press({ key: 'sec-usage' })
+  expect(await has(/Fable 주간/)).toBe(true)
+  expect(await has(/⏱ 5시간/)).toBe(true)
+  expect(await has(/ON일 때 보낼 양/)).toBe(false)
+  await dash.press({ key: 'sec-credit' })
+  expect(await has(/콘솔 잔액/)).toBe(true)
+  await dash.press({ key: 'sec-route' })
+  expect(await has(/7일 합계/)).toBe(true)
+  await dash.press({ key: 'sec-usage' })
+  expect(await has(/Fable 주간/)).toBe(false)
+  expect(await has(/⏱ 5시간/)).toBe(true)
   await dash.unmount()
 })

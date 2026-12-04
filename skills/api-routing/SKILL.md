@@ -17,7 +17,7 @@ The person picks a level (dashboard z/c/v, or `/api-router level 1|2|3`); the sy
 
 - **1 light:** only large text work (many items, long summaries or drafts) goes to a batch. Do the rest here; use api-worker only when asked.
 - **2 normal (default):** self-contained text work goes to a batch; multi-step tool work that a written brief can carry goes to api-worker.
-- **3 maximum:** every piece of work that can be done from a written brief goes to the API, small ones too (text to a batch, or `api_ask` when needed now; tool work to api-worker). Here you only talk with the person, decide, brief, and check results.
+- **3 maximum (operator mode):** you are the operator. Never write or edit code, tests or documents yourself, however small: every piece of execution goes to api-worker with a self-contained brief, and every Agent tool call uses subagent_type api-router:api-worker, never Explore, general-purpose or Plan (searches and reviews included); pure text work goes to a batch (or `api_ask` when needed now). You only decide, brief, and check results (read diffs and test output). Before any Edit or Write, turn it into a brief instead.
 
 ## Route to the API
 
