@@ -106,7 +106,9 @@ for (const surface of ['terminal', 'desktop'] as const) {
       expect(await band.drawn()).toMatchObject({ type: 'Box' })
       expect(await band.find({ type: 'Button', key: 'band-key' })).toBeDefined()
       const buttons = await band.findAll({ type: 'Button' })
-      expect(buttons.length).toBe(bodyColumns >= 60 ? 3 : 2)
+      // The switch, the key and the dashboard button are reserved at every width.
+      expect(buttons.length).toBe(3)
+      expect(await band.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
       expect(await band.find({ type: "Button", key: "band-switch" })).toBeDefined()
       // The mascot shows once the row has room for it.
       // The status pill shows once the row has room for it.
@@ -563,7 +565,7 @@ test('a running api-worker shows as a chip on the band, then as finished for 5 s
   await $.agent.spawn({ prompt: 'Count the files.', description: '파일 세기', subagentType: 'api-router:api-worker' } as never)
   band = await mount()
   expect(JSON.stringify(await band.drawn())).toMatch(/api-worker/)
-  expect(await band.find({ type: 'Text', text: /api-worker 작업 중 · 파일 세기 · 0단계/ })).toBeDefined()
+  expect(await band.find({ type: 'Text', text: /⠋ api-worker 작업 중 · 0초 · 파일 세기 · 0단계/ })).toBeDefined()
   // The controls stay where they were.
   expect(await band.find({ type: 'Button', key: 'band-switch' })).toBeDefined()
   expect(await band.find({ type: 'Button', key: 'band-key' })).toBeDefined()
@@ -576,7 +578,7 @@ test('a running api-worker shows as a chip on the band, then as finished for 5 s
     component: 'AbovePrompt',
     props: { hasSurvey: false, bodyColumns: 30 },
   } as never)
-  expect(await narrow.find({ type: 'Text', text: /^🛠 api-worker 0단계$/ })).toBeDefined()
+  expect(await narrow.find({ type: 'Text', text: /^⠋ api-worker 0단계$/ })).toBeDefined()
   await narrow.unmount()
 
   const done = await $.turn.complete({ answer: 'done', durationMs: 10, isAborted: false, turnId: 't1', agentId: 'worker-1', reason: 'end_turn' } as never)
@@ -599,6 +601,119 @@ test('a running api-worker shows as a chip on the band, then as finished for 5 s
   band = await mount()
   expect(JSON.stringify(await band.drawn())).not.toMatch(/api-worker/)
   await band.unmount()
+})
+
+// A worker's model request answered by a fake API: each reply is one step of the worker's loop.
+// deadTimers: the clock moves but no $.clock.after ever fires, as after a hot reload that dropped them.
+const workerSetup = ($: never, on: never, replies: object[], deadTimers = false) => {
+  const base = Date.parse('2026-12-04T00:00:00Z')
+  let t = base
+  const clock = deadTimers ? { advance: async (ms: number) => void (t += ms) } : mock.clock(on, { now: base })
+  if (deadTimers) {
+    const h = on as (name: string, fn: () => unknown) => void
+    h('clock.now', () => ({ value: t }))
+    h('clock.after', () => ({ deny: 'reloaded' }))
+  }
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const hook = on as (name: string, fn: (...a: never[]) => unknown) => void
+  hook('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  hook('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'worker-1' }))
+  hook('session.messages', () => ({ value: [{ role: 'user', content: [{ type: 'text', text: 'Edit it.' }] }] }))
+  hook('ui.status', () => ({ value: undefined }))
+  hook('ui.toast', () => ({ value: undefined }))
+  let n = 0
+  hook('http.fetch', () => {
+    const reply = replies[Math.min(n++, replies.length - 1)]
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ ...reply, usage: { input_tokens: 1000, output_tokens: 100, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } }) } }
+  })
+  const $$ = $ as unknown as { agent: { spawn: (x: never) => Promise<unknown> }; turn: { step: (x: never) => AsyncGenerator<unknown, unknown> }; ui: { mount: (x: never) => Promise<{ find: (x: never) => Promise<unknown>; drawn: () => Promise<unknown>; unmount: () => Promise<void> }> } }
+  const spawn = () => $$.agent.spawn({ prompt: 'Edit it.', description: '고치기', subagentType: 'api-router:api-worker' } as never)
+  let index = 0
+  const step = async () => {
+    const gen = $$.turn.step({ turnId: 't1', index: index++, model: 'claude-sonnet-5-5', messageCount: 1, agentId: 'worker-1' } as never)
+    for (;;) if ((await gen.next()).done) break
+  }
+  const chip = async (width = 140) => {
+    const band = await $$.ui.mount({ plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: width } } as never)
+    const texts = JSON.stringify(await band.drawn()).match(/(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|✅|🛠) api-worker[^"]*/g) ?? []
+    await band.unmount()
+    return texts[0] ?? null
+  }
+  return { clock, spawn, step, chip }
+}
+
+test('a worker that ends with end_turn alone, with no turn.complete, still disappears after 5 seconds', async ($, on) => {
+  const w = workerSetup($ as never, on as never, [{ content: [{ type: 'text', text: 'finished' }], stop_reason: 'end_turn' }])
+  await w.spawn()
+  expect(await w.chip()).toMatch(/api-worker 작업 중/)
+  await w.step()
+  expect(await w.chip()).toMatch(/^✅ api-worker 끝/)
+  await w.clock.advance(4900)
+  expect(await w.chip()).toMatch(/^✅ api-worker 끝/)
+  await w.clock.advance(200)
+  expect(await w.chip()).toBeNull()
+})
+
+test('a finished entry hides at render once 5 seconds pass, even if no timer removed it', async ($, on) => {
+  const w = workerSetup($ as never, on as never, [{ content: [{ type: 'text', text: 'finished' }], stop_reason: 'end_turn' }], true)
+  await w.spawn()
+  await w.step()
+  expect(await w.chip()).toMatch(/^✅/)
+  // The removal timer is refused (as a reload would), so only the render's own check hides it.
+  await w.clock.advance(5000)
+  expect(await w.chip()).toBeNull()
+})
+
+test('entries a reload left behind are dropped by session.start', async ($, on) => {
+  // A reload kills pending timers: here none ever fires, so nothing removes an entry.
+  const w = workerSetup($ as never, on as never, [{ content: [{ type: 'text', text: 'finished' }], stop_reason: 'end_turn' }], true)
+  const h = on as never as (n: string, f: () => unknown) => void
+  h('session.usage', () => ({ value: { rateLimits: undefined } }))
+  for (const name of ['agent.register', 'command.register', 'tool.register']) h(name, () => ({ value: undefined }))
+  h('session.start', () => ({ cwd: '/work' }))
+  const start = () => ($ as unknown as { session: { start: (x: never) => Promise<unknown> } }).session.start({ cwd: '/work', surface: 'desktop', isInteractive: true } as never)
+  await w.spawn()
+  // It runs, then 10 minutes pass with no step and no timer: a leftover that still draws as running.
+  await w.clock.advance(10 * 60_000)
+  expect(await w.chip()).toMatch(/api-worker 작업 중/)
+  await start()
+  expect(await w.chip()).toBeNull()
+  // A finished one, caught within its 5 seconds: the reload drops it too.
+  await w.spawn()
+  await w.step()
+  expect(await w.chip()).toMatch(/^✅ api-worker 끝/)
+  await start()
+  expect(await w.chip()).toBeNull()
+})
+
+test('a running worker spins and shows what it is doing', async ($, on) => {
+  const w = workerSetup($ as never, on as never, [
+    { content: [{ type: 'tool_use', id: 'tu1', name: 'Edit', input: { file_path: '/a/b/register.tsx', old_string: 'x', new_string: 'y' } }], stop_reason: 'tool_use' },
+    { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' },
+  ])
+  await w.spawn()
+  const first = await w.chip()
+  await w.clock.advance(850)
+  const second = await w.chip()
+  expect(first).toMatch(/^⠋ api-worker 작업 중 · 0초/)
+  expect(second).toMatch(/^⠙ api-worker 작업 중 · 0초|^⠙ api-worker 작업 중 · 1초/)
+  expect(second).not.toBe(first)
+  await w.step()
+  expect(await w.chip()).toContain('Edit register.tsx')
+  // Narrow: the chip steps down to its short form, but the three controls stay.
+  const narrow = await $.ui.mount({ plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 40 } } as never)
+  expect((await narrow.findAll({ type: 'Button' })).length).toBe(3)
+  expect(await narrow.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
+  expect(await narrow.find({ type: 'Button', key: 'band-key' })).toBeDefined()
+  expect(await narrow.find({ type: 'Button', key: 'band-switch' })).toBeDefined()
+  expect(await narrow.find({ type: 'Text', text: /api-worker \d+단계$/ })).toBeDefined()
+  await narrow.unmount()
+  // Finished: no spinner, and the loop stops (the chip is gone five seconds later).
+  await w.step()
+  expect(await w.chip()).toMatch(/^✅ api-worker 끝/)
+  await w.clock.advance(5100)
+  expect(await w.chip()).toBeNull()
 })
 
 test('the dashboard reads usage, then credit, then routing, with the settings last', async ($, on) => {

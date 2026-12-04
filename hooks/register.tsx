@@ -561,34 +561,118 @@ function workerMessages(msgs: readonly { role: string; content: readonly unknown
 
 const workerIds = new Set<string>()
 // The api-worker agents running now, by agentId: what the band's chip and the status line read.
+// It lives in session state and outlives a hot reload; module variables and timers do not.
 const workers = atom({ plugin: 'api-router', key: 'workers' } as const, {} as Record<string, WorkerRun>)
+// A counter the tick loop bumps while a worker runs, so the chip's spinner turns. Renders only read it.
+const workerTick = atom({ plugin: 'api-router', key: 'workerTick' } as const, 0)
 const clip = (s: string, n: number) => {
   const chars = [...s.replace(/\s+/g, ' ').trim()]
   return chars.length > n ? `${chars.slice(0, n - 1).join('')}…` : chars.join('')
 }
+const WORKER_LINGER_MS = 5000
+// A running entry with no step for this long is a leftover (a reload lost its end), not a live worker.
+const WORKER_STALE_MS = 5 * 60_000
+const SPIN_MS = 800
+const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+const isShown = (r: WorkerRun, now: number) => r.doneAt === undefined || now - r.doneAt < WORKER_LINGER_MS
+const elapsedText = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`
+}
 // The chip's words at three lengths: full, without the description, and the bare step count.
-// Running runs lead; once none runs, finished ones stay as a ✅ chip for WORKER_LINGER_MS.
-const workerTexts = (rec: Record<string, WorkerRun>) => {
-  const all = Object.values(rec)
+// Running runs lead, with a turning spinner and the time so far; once none runs, finished ones
+// stay as a ✅ chip until WORKER_LINGER_MS after doneAt. `now` is the clock a render read; this
+// only reads it, so an old entry hides itself even if no hook ever removed it.
+const workerTexts = (rec: Record<string, WorkerRun>, now: number, tick = 0) => {
+  const all = Object.values(rec).filter(r => isShown(r, now))
   if (!all.length) return null
   const running = all.filter(r => r.doneAt === undefined)
   const done = running.length === 0
   const runs = done ? all : running
   const steps = runs.reduce((a, r) => a + r.steps, 0)
   const tail = `${steps}단계 · ~${usd(runs.reduce((a, r) => a + r.cost, 0))}`
-  const head = done ? '✅ api-worker 끝' : runs.length > 1 ? `🛠 api-worker ${runs.length}개 작업 중` : '🛠 api-worker 작업 중'
-  const mid = `${head} · ${tail}`
-  const desc = runs.length === 1 ? clip(runs[0]!.description, 20) : ''
-  const long = desc ? `${head} · ${desc} · ${tail}` : mid
-  return { long, mid, short: done ? '✅ api-worker 끝' : `🛠 api-worker ${steps}단계`, steps, tail, done }
+  const count = runs.length > 1 ? `${runs.length}개 ` : ''
+  const frame = SPIN[Math.abs(tick) % SPIN.length]!
+  const only = runs.length === 1 ? runs[0]! : undefined
+  const action = only?.lastAction ? clip(only.lastAction, 28) : ''
+  const detail = action || (only ? clip(only.description, 20) : '')
+  if (done) {
+    const head = '✅ api-worker 끝'
+    const mid = `${head} · ${tail}`
+    const long = detail ? `${head} · ${clip(only!.description, 20)} · ${tail}` : mid
+    return { long, mid, short: head, status: mid, steps, tail, done }
+  }
+  const since = Math.min(...runs.map(r => r.startedAt))
+  const head = `${frame} api-worker ${count}작업 중`
+  const mid = `${head} · ${elapsedText(now - since)} · ${tail}`
+  const long = detail ? `${head} · ${elapsedText(now - since)} · ${detail} · ${tail}` : mid
+  // The status line is written on events only, so it carries no spinner and no clock.
+  const status = `🛠 api-worker ${count}작업 중${action ? ` · ${action}` : ''} · ${tail}`
+  return { long, mid, short: `${frame} api-worker ${steps}단계`, status, steps, tail, done }
 }
-const WORKER_LINGER_MS = 5000
-// Written from event hooks only (spawn, step, complete), never from a render.
-async function setWorkers($: EngineInterface, change: (cur: Record<string, WorkerRun>) => Record<string, WorkerRun>) {
-  const nextRec = change(await read($, workers))
+// Drops what has outlived its chip: finished past the linger (all of them, after a reload),
+// and running ones with no sign of life. Returns the same object when nothing goes.
+const pruneWorkers = (rec: Record<string, WorkerRun>, now: number, afterReload = false) => {
+  const keep = Object.entries(rec).filter(([, r]) =>
+    r.doneAt !== undefined ? !afterReload && now - r.doneAt < WORKER_LINGER_MS : now - (r.lastAt ?? r.startedAt) <= WORKER_STALE_MS)
+  return keep.length === Object.keys(rec).length ? rec : Object.fromEntries(keep)
+}
+// Written from event hooks only (spawn, step, complete, timers), never from a render.
+async function setWorkers(
+  $: EngineInterface,
+  change: (cur: Record<string, WorkerRun>) => Record<string, WorkerRun>,
+  afterReload = false,
+) {
+  const now = await $.clock.now()
+  const nextRec = pruneWorkers(change(await read($, workers)), now, afterReload)
   await update($, workers, () => nextRec)
-  $.ui.status(workerTexts(nextRec)?.mid)
+  $.ui.status(workerTexts(nextRec, now)?.status)
   return nextRec
+}
+// A short "Edit register.tsx" / "Bash claude plugin test" for the chip: the tool and a clipped target.
+const actionOf = (name: string, input: unknown) => {
+  const i = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+  const path = [i.file_path, i.path, i.notebook_path].find(v => typeof v === 'string') as string | undefined
+  const target = path ? path.split('/').filter(Boolean).pop()! : typeof i.command === 'string' ? i.command : typeof i.pattern === 'string' ? i.pattern : ''
+  return clip(`${name} ${target}`, 36)
+}
+let tickOn = false
+let tickAt = 0
+// One loop, started from an event hook while a worker runs; it turns the spinner and ends when none runs.
+// A reload resets the flag and kills the timer, and the next event starts it again.
+function startTick($: EngineInterface, now: number) {
+  if (tickOn && now - tickAt < SPIN_MS * 5) return
+  tickOn = true
+  tickAt = now
+  const beat = () => {
+    void (async () => {
+      const at = await $.clock.now()
+      tickAt = at
+      let rec = await read($, workers)
+      const kept = pruneWorkers(rec, at)
+      if (kept !== rec) rec = await setWorkers($, () => kept)
+      if (!Object.values(rec).some(r => r.doneAt === undefined)) {
+        tickOn = false
+        return
+      }
+      await update($, workerTick, n => n + 1)
+      $.clock.after(SPIN_MS, beat)
+    })()
+  }
+  $.clock.after(SPIN_MS, beat)
+}
+// Marks a worker finished, once: whichever of turn.complete or its last step says so first.
+async function finishWorker($: EngineInterface, id: string) {
+  const run = (await read($, workers))[id]
+  if (!run || run.doneAt !== undefined) return
+  const at = await $.clock.now()
+  await setWorkers($, cur => (cur[id] ? { ...cur, [id]: { ...cur[id]!, doneAt: at, lastAt: at } } : cur))
+  $.ui.toast(`api-worker 끝: ${run.steps}단계 · ~${usd(run.cost)}`)
+  // The band needs a redraw at the 5 s mark. A reload kills this timer; session.start prunes then.
+  $.clock.after(WORKER_LINGER_MS, () => {
+    // A worker that woke again by then (its doneAt is gone) stays.
+    void setWorkers($, cur => Object.fromEntries(Object.entries(cur).filter(([k, r]) => k !== id || r.doneAt === undefined)))
+  })
 }
 async function isWorker($: EngineInterface, agentId: string) {
   if (workerIds.has(agentId)) return true
@@ -778,7 +862,7 @@ const STEP_LABEL: Record<Level3, string> = { 1: '가볍게', 2: '보통', 3: '�
 const STEP_HINT: Record<Level3, string> = {
   1: '큰 글 작업만 배치로',
   2: '글 작업은 배치, 여러 단계 파일·명령 작업은 api-worker',
-  3: '혼자 끝낼 수 있는 일은 작은 것까지 전부 API로',
+  3: '오퍼레이터 방식: 메인은 판단·확인만, 코드 작성과 에이전트 호출까지 전부 api-worker로',
 }
 const levelRule = (l: Level3, d: Delegate) =>
   l === 1
@@ -1085,6 +1169,9 @@ export const register: Register = (on, options) => {
   const { promoBudget } = cfg
 
   on('session.start', async ($, e, next) => {
+    // A reload drops the timers and module variables but not this atom: clear what it left behind.
+    await setWorkers($, cur => cur, true)
+    tickOn = false
     const b = Number((await $.store.get('batchSpent')) ?? 0)
     const a = Number((await $.store.get('askSpent')) ?? 0)
     await update($, batchSpent, () => b)
@@ -1207,24 +1294,17 @@ export const register: Register = (on, options) => {
       const id = r.agentId
       workerIds.add(id)
       const startedAt = await $.clock.now()
-      await setWorkers($, cur => ({ ...cur, [id]: { description: e.description || WORKER, steps: 0, cost: 0, startedAt } }))
+      await setWorkers($, cur => ({ ...cur, [id]: { description: e.description || WORKER, steps: 0, cost: 0, startedAt, lastAt: startedAt } }))
+      startTick($, startedAt)
     }
     return r
   })
 
-  // A worker's answer is its own turn.complete: its chip leaves and one line says what it came to.
+  // A worker's answer is its own turn.complete (agentId is the spawn's agentId): its chip turns to
+  // ✅ for a few seconds and one line says what it came to. The last step's end_turn does the same
+  // if this one never arrives.
   on('turn.complete', async ($, e, next) => {
-    const id = e.agentId
-    const run = id ? (await read($, workers))[id] : undefined
-    if (id && run) {
-      // Keep it on the band as finished for a few seconds, then drop it.
-      const at = await $.clock.now()
-      await setWorkers($, cur => (cur[id] ? { ...cur, [id]: { ...cur[id]!, doneAt: at } } : cur))
-      $.ui.toast(`api-worker 끝: ${run.steps}단계 · ~${usd(run.cost)}`)
-      $.clock.after(WORKER_LINGER_MS, () => {
-        void setWorkers($, cur => Object.fromEntries(Object.entries(cur).filter(([k]) => k !== id)))
-      })
-    }
+    if (e.agentId) await finishWorker($, e.agentId)
     return next(e)
   })
 
@@ -1281,11 +1361,16 @@ export const register: Register = (on, options) => {
     await addSpent($, cfg, 'ask', stepCost)
     if (worker && e.agentId) {
       const id = e.agentId
-      const startedAt = await $.clock.now()
+      const at = await $.clock.now()
+      const tool = m.content.find(b => b.type === 'tool_use')
+      const lastAction = tool ? actionOf(String(tool.name), tool.input) : undefined
       await setWorkers($, cur => {
-        const was = cur[id] ?? { description: WORKER, steps: 0, cost: 0, startedAt }
-        return { ...cur, [id]: { ...was, steps: was.steps + 1, cost: was.cost + stepCost } }
+        const was = cur[id] ?? { description: WORKER, steps: 0, cost: 0, startedAt: at }
+        // A step means it is alive (again): lastAt moves, and a stale doneAt goes.
+        const { doneAt: _gone, ...live } = was
+        return { ...cur, [id]: { ...live, steps: was.steps + 1, cost: was.cost + stepCost, lastAt: at, ...(lastAction ? { lastAction } : {}) } }
       })
+      startTick($, at)
     }
     const thoughts = m.content.filter(b => b.type === 'thinking' || b.type === 'redacted_thinking')
     const firstTool = m.content.find(b => b.type === 'tool_use')
@@ -1315,6 +1400,8 @@ export const register: Register = (on, options) => {
       yield { kind: 'text' as const, index: index++, text: answer }
     }
     const usage = { ...m.usage, model: m.model ?? model }
+    // A worker whose step ends with no tool to run is done, whether or not turn.complete names it.
+    if (worker && e.agentId && stopReason === 'end_turn' && !toolUses.length) await finishWorker($, e.agentId)
     yield { kind: 'stop' as const, stopReason, usage }
     return done(answer, stopReason, toolUses, usage)
   })
@@ -1550,19 +1637,20 @@ export const register: Register = (on, options) => {
       status: cellWidth(face) + 6,
       routing: cellWidth(chipShort) + 4,
     }
-    // Worth after the controls: the mode's first three figures, the dashboard button,
-    // the rest of the figures, then the routing chip.
-    const worth: BandItem[] = [...figs.slice(0, 3), 'dash', ...figs.slice(3), 'routing']
-    // The switch and the key button stay whenever they are switched on, however narrow the row.
+    // Worth after the controls: the mode's first three figures, the rest of the figures,
+    // then the routing chip.
+    const worth: BandItem[] = [...figs.slice(0, 3), ...figs.slice(3), 'routing']
+    // The switch, the dashboard button and the key button stay whenever they are switched on,
+    // however narrow the row: the worker chip and the figures take what is left.
     const on_ = new Set<BandItem>()
-    for (const id of ['switch', 'key'] as const) {
+    for (const id of ['switch', 'dash', 'key'] as const) {
       if (!shown(id)) continue
       used += cost[id]
       on_.add(id)
     }
-    // The api-worker chip comes next, ahead of every figure: its short form is always drawn
-    // while a worker runs, and it widens first when the row has the room.
-    const work = workerTexts(await read($, workers))
+    // The api-worker chip comes next, ahead of every figure but behind the controls: its short
+    // form is always drawn while a worker runs, and it widens (mid, then long) as the row has room.
+    const work = workerTexts(await read($, workers), now, await read($, workerTick))
     const chipCost = (s: string) => cellWidth(s) + 4
     let workText = ''
     if (work) {

@@ -18,8 +18,8 @@ export type Balance = { amount: number; at: number; spentAt: number; src?: strin
 /** The promo credit the person last read off the console, and the batch and immediate-call spend at that moment (a missing askAt counts as 0). spentAtExpiry is the promo's spend when it was first seen expired; after that the promo absorbs no more. */
 export type PromoBase = { amount: number; at: number; batchAt: number; askAt?: number; spentAtExpiry?: number; src?: string }
 
-/** One running api-worker agent: its task, the steps answered from the API so far and what they cost. */
-export type WorkerRun = { description: string; steps: number; cost: number; startedAt: number; doneAt?: number }
+/** One running api-worker agent: its task, the steps answered from the API so far and what they cost. doneAt is an absolute time (ms); lastAt is its last sign of life; lastAction is the tool its latest step asked for. */
+export type WorkerRun = { description: string; steps: number; cost: number; startedAt: number; doneAt?: number; lastAt?: number; lastAction?: string }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -58,6 +58,8 @@ declare module 'claude-code' {
       routeLevel: 1 | 2 | 3 | null
       /** The api-worker agents running now, by agentId (the band's chip and the status line read it). */
       workers: Record<string, WorkerRun>
+      /** Counts the chip spinner's turns while a worker runs; only the tick loop writes it. */
+      workerTick: number
     }
   }
 }
