@@ -38,6 +38,13 @@ claude plugin install api-router --marketplace techkwon/api-router
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <질문>` | 모델 없이 바로 API 호출 (구독을 다 써도 동작) |
 | `/api-router batch [모델] <질문>` | 배치 1건 보내기 (프로모 크레딧 먼저 사용) |
 | `/api-router result <배치 번호>` | 배치 결과 받기 |
+| `/api-router main on` / `off` / `auto` | 이 세션의 메인 대화를 API 키로 보내기 / 구독만 쓰기 / 자동(한도 100%가 되면 API, 초기화되면 구독) |
+
+### 구독 한도를 다 썼을 때 자동 전환
+
+- **메인 대화:** 5시간 또는 주간 한도가 100%가 되면, 모드가 대화의 각 단계를 내 API 키로 Claude API에 보내고 답을 대신 돌려줍니다. 초기화되면 다음 단계부터 구독으로 돌아옵니다. API ON/OFF 스위치가 OFF면 전환하지 않습니다. 터미널에서는 `API_ROUTER_MAIN=on claude`로 처음부터 API로 시작할 수 있습니다.
+- **`api-router:api-worker` 서브에이전트:** 언제나 API 키(Sonnet)로 도는 서브에이전트입니다. 파일 읽기·쓰기·수정과 셸 명령을 쓸 수 있습니다.
+- API로 도는 동안은 간소판입니다. 도구는 Read·Write·Edit·Bash 네 가지이고, Claude Code 원래 시스템 지시문 대신 모드의 짧은 지시문을 씁니다. 단계마다 대화 전체를 정가로 보내므로(캐시 사용) 긴 대화일수록 비쌉니다.
 
 API 보내기가 켜져 있으면 Claude가 `api-routing` 스킬에 따라 대량 문항 생성·요약·번역 같은 일을 배치 도구로 보냅니다. 꺼져 있으면 모델의 배치 도구는 아무것도 보내지 않습니다.
 

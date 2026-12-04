@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, TurnUsage } from 'claude-code'
 
 import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, RouteMode, Weekly } from '../types'
 import { ICONS, type IconName, gifSvg } from './icons'
@@ -46,6 +46,7 @@ const bandFigures = (routing: boolean): BandItem[] =>
 // The whole row as it reads left to right: the switch, the figures, the routing chip, the buttons.
 const bandOrder = (routing: boolean): BandItem[] => ['switch', ...bandFigures(routing), 'routing', 'key', 'dash']
 const promoBase = atom({ plugin: 'api-router', key: 'promoBase' } as const, { amount: 0, at: 0, batchAt: 0 } as PromoBase)
+const mainRoute = atom({ plugin: 'api-router', key: 'mainRoute' } as const, 'auto' as 'auto' | 'on' | 'off')
 const balanceEdit = atom({ plugin: 'api-router', key: 'balanceEdit' } as const, false)
 
 
@@ -453,6 +454,146 @@ async function askOnce($: EngineInterface, cfg: Cfg, a: CallArgs & { prompt: str
   return `${textOf(m.content)}\n\n(stop: ${m.stop_reason}, estimated cost ${usd(cost)})`
 }
 
+
+// ── api-worker: a subagent whose every model request goes to the API with the key ──
+// Claude Code picks the account for its own requests; a mod cannot. So the mod answers
+// this agent's steps itself (a turn.step hook that does not call next): it reads the
+// agent's conversation in Messages API form, sends it with the key, and streams the reply
+// back, tool calls included. The engine then runs those tools here as for any subagent.
+const WORKER = 'api-worker'
+const WORKER_MODEL = 'claude-sonnet-5-5'
+const WORKER_PROMPT =
+  'You are api-worker, a Claude Code subagent on the user\'s Mac. Do the task you are given with the tools ' +
+  'Read, Write, Edit and Bash, then end with a short report of what you did and found. Use absolute paths. ' +
+  'Answer in the language of the task.'
+const WORKER_TOOLS = [
+  {
+    name: 'Read',
+    description: 'Read a file from the local filesystem. Returns lines with line numbers.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: 'Absolute path' },
+        offset: { type: 'number', description: 'Line to start from' },
+        limit: { type: 'number', description: 'Number of lines' },
+      },
+      required: ['file_path'],
+    },
+  },
+  {
+    name: 'Write',
+    description: 'Write a file, replacing it if it exists. Read an existing file first.',
+    input_schema: {
+      type: 'object',
+      properties: { file_path: { type: 'string' }, content: { type: 'string' } },
+      required: ['file_path', 'content'],
+    },
+  },
+  {
+    name: 'Edit',
+    description: 'Replace an exact, unique piece of text in a file (read it first).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string' },
+        old_string: { type: 'string' },
+        new_string: { type: 'string' },
+        replace_all: { type: 'boolean' },
+      },
+      required: ['file_path', 'old_string', 'new_string'],
+    },
+  },
+  {
+    name: 'Bash',
+    description: 'Run a shell command (zsh on macOS) and return its output.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        command: { type: 'string' },
+        description: { type: 'string', description: 'What the command does, in a few words' },
+        timeout: { type: 'number', description: 'Milliseconds, at most 600000' },
+      },
+      required: ['command'],
+    },
+  },
+]
+const KEEP_BLOCKS = new Set(['text', 'image', 'document', 'tool_use', 'tool_result'])
+
+/** The agent's conversation as the API takes it: known blocks only, the last one marked for the cache. */
+function workerMessages(msgs: readonly { role: string; content: readonly unknown[] }[]) {
+  const out = msgs
+    .map(m => ({
+      role: m.role,
+      content: m.content
+        .filter(b => KEEP_BLOCKS.has(String((b as { type?: unknown }).type)))
+        .map(b => {
+          const { cache_control: _c, ...rest } = b as Record<string, unknown>
+          return rest
+        }),
+    }))
+    .filter(m => m.content.length > 0)
+  const last = out[out.length - 1]
+  if (last) {
+    const i = last.content.length - 1
+    last.content[i] = { ...last.content[i], cache_control: { type: 'ephemeral' } }
+  }
+  return out
+}
+
+const workerIds = new Set<string>()
+async function isWorker($: EngineInterface, agentId: string) {
+  if (workerIds.has(agentId)) return true
+  try {
+    const a = (await $.agent.list()).find(x => x.id === agentId)
+    if (a && a.type.endsWith(`:${WORKER}`)) {
+      workerIds.add(agentId)
+      return true
+    }
+  } catch {}
+  return false
+}
+
+
+/** The session's model as an API model id (aliases and suffixes such as [1m] dropped). */
+const apiModelOf = (m: string) => {
+  const id = m.replace(/\[.*\]$/, '')
+  const hit = MODELS.find(x => x === id || x.includes(id))
+  return hit ?? DEFAULT_MODEL
+}
+const mainPrompt = (cwd: string) =>
+  'You are Claude Code, continuing this conversation through the Claude API with the user\'s own API key, ' +
+  'because their Claude subscription usage is used up (or they chose the API). You have the tools Read, Write, ' +
+  `Edit and Bash on the user's Mac; the working directory is ${cwd}. Other tools named in earlier turns are ` +
+  'listed so the history stays valid; prefer the four above. Keep following the instructions and context ' +
+  'given earlier in the conversation (language, rules, style). Use absolute paths.'
+
+/** The four tools, plus a bare entry for any other tool the history names, so its calls stay valid. */
+function toolsFor(messages: { content: Record<string, unknown>[] }[]) {
+  const have = new Set(WORKER_TOOLS.map(t => t.name))
+  const extra: typeof WORKER_TOOLS = []
+  for (const m of messages)
+    for (const b of m.content)
+      if (b.type === 'tool_use' && !have.has(String(b.name))) {
+        have.add(String(b.name))
+        extra.push({ name: String(b.name), description: 'A tool used earlier in this conversation.', input_schema: { type: 'object', properties: {}, required: [] } } as never)
+      }
+  return [...WORKER_TOOLS, ...extra]
+}
+
+/** Whether the plan is used up: the 5-hour or weekly window at 100%. */
+async function planUsedUp($: EngineInterface) {
+  const all = await read($, limits)
+  return (all.five_hour?.percentUsed ?? 0) >= 100 || (all.seven_day?.percentUsed ?? 0) >= 100
+}
+
+/** Main goes to the API when forced on, or in auto once the plan is used up; never with routing OFF. */
+async function mainOnApi($: EngineInterface, cfg: Cfg) {
+  const r = await read($, mainRoute)
+  if (r === 'off') return false
+  if (r === 'on') return true
+  return (await read($, mode)) !== 'off' && (await planUsedUp($))
+}
+
 async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) {
   const all: Record<string, { percentUsed: number; resetsAt?: string }> = { ...(await read($, limits)) }
   for (const l of list) all[l.kind] = { percentUsed: l.percentUsed, resetsAt: l.resetsAt }
@@ -749,9 +890,22 @@ export const register: Register = (on, options) => {
     } catch {}
     void pullPlanUsage($, true)
 
+    // API_ROUTER_MAIN=on|off|auto picks this session's main route when it starts.
+    const envMain = String((await $.env.get('API_ROUTER_MAIN')) ?? '').toLowerCase()
+    if (envMain === 'on' || envMain === 'off' || envMain === 'auto') await update($, mainRoute, () => envMain)
+
+    await $.agent.register({
+      name: WORKER,
+      description:
+        'A subagent billed to the API key (not the subscription). Give it a self-contained task; it reads, ' +
+        'writes and edits files and runs shell commands, then reports back.',
+      prompt: WORKER_PROMPT,
+      tools: ['Read', 'Write', 'Edit', 'Bash'],
+    })
+
     await $.command.register({
       name: 'api-router',
-      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, key, status, on, off, auto, balance <purchased> [promo]',
+      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, key, status, on, off, auto, balance <purchased> [promo]',
       argumentHint: '[ask|batch [model] <prompt> | result <id> | status | on | off | auto | key | balance <purchased> [promo]]',
     })
 
@@ -816,6 +970,64 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (e.subagentType.endsWith(`:${WORKER}`) && r.agentId) workerIds.add(r.agentId)
+    return r
+  })
+
+  // Steps answered here from the API, so no request goes out on the subscription:
+  // every step of api-worker, and main's own once the plan is used up (or forced on).
+  on('turn.step', async function* ($, e, next) {
+    const worker = !!e.agentId && (await isWorker($, e.agentId))
+    const main = !e.agentId && (await mainOnApi($, cfg))
+    if (!worker && !main) return yield* next(e)
+    const model = worker ? WORKER_MODEL : apiModelOf(e.model)
+    if (main && e.index === 0) $.ui.toast('메인 대화를 API 키로 보내는 중 (구독 대신)')
+    const done = (answer: string, stopReason: 'end_turn' | 'tool_use' | 'max_tokens', toolUses: { name: string; input: unknown }[] = [], usage: TurnUsage | null = null) =>
+      ({ turnId: e.turnId, index: e.index, answer, toolUses, stopReason, usage })
+    const fail = function* (why: string) {
+      const text = `${worker ? 'api-worker' : 'api-router'}: API 호출 실패 (${why}). 구독으로 대신 보내지 않았어요.`
+      yield { kind: 'text' as const, index: 0, text }
+      yield { kind: 'stop' as const, stopReason: 'end_turn' as const, usage: null }
+      return done(text, 'end_turn')
+    }
+    const msgs = await $.session.messages(e.agentId ? { agentId: e.agentId, as: 'api' } : { as: 'api' })
+    if (!Array.isArray(msgs)) return yield* fail((msgs as { deny: string }).deny)
+    const messages = workerMessages(msgs as never)
+    const system = worker ? WORKER_PROMPT : mainPrompt(await $.session.cwd())
+    let m: { content: Record<string, unknown>[]; stop_reason: string; usage: TurnUsage }
+    try {
+      m = JSON.parse(
+        await call($, cfg, 'POST', `${API}/messages`, {
+          model,
+          max_tokens: 16000,
+          system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+          tools: toolsFor(messages),
+          messages,
+        }, { timeoutMs: 600_000 }),
+      )
+    } catch (err) {
+      return yield* fail(err instanceof Error ? err.message : String(err))
+    }
+    await addSpent($, 'ask', costOf(model, m.usage, 1))
+    const toolUses: { name: string; input: unknown }[] = []
+    let answer = ''
+    for (const [index, b] of m.content.entries()) {
+      if (b.type === 'text') {
+        answer += String(b.text)
+        yield { kind: 'text' as const, index, text: String(b.text) }
+      } else if (b.type === 'tool_use') {
+        toolUses.push({ name: String(b.name), input: b.input })
+        yield { kind: 'tool' as const, index, id: String(b.id), name: String(b.name) }
+        yield { kind: 'input' as const, index, json: JSON.stringify(b.input ?? {}) }
+      }
+    }
+    const stopReason = m.stop_reason === 'tool_use' ? 'tool_use' : m.stop_reason === 'max_tokens' ? 'max_tokens' : 'end_turn'
+    yield { kind: 'stop' as const, stopReason, usage: m.usage }
+    return done(answer, stopReason, toolUses, m.usage)
+  })
+
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits')) await takeWeekly($, cfg, e.rateLimits)
     await ensurePromoBase($, cfg)
@@ -859,6 +1071,19 @@ export const register: Register = (on, options) => {
       await setBalance($, cfg, bal[1]!)
       if (bal[2]) await setPromo($, cfg, bal[2])
     }
+    const mainArg = /^main\s+(on|off|auto)$/.exec(arg)
+    if (mainArg) {
+      const r = mainArg[1] as 'on' | 'off' | 'auto'
+      await update($, mainRoute, () => r)
+      return {
+        text:
+          r === 'on'
+            ? '이 세션의 메인 대화를 지금부터 API 키로 보내요 (정가, 도구는 Read·Write·Edit·Bash). 되돌리려면 /api-router main auto'
+            : r === 'off'
+              ? '이 세션의 메인 대화는 한도를 다 써도 구독으로만 보내요.'
+              : '자동: 5시간이나 주간 한도가 100%가 되면 메인 대화를 API로 보내고, 초기화되면 구독으로 돌아와요.',
+      }
+    }
     if (arg === 'on' || arg === 'off' || arg === 'auto') await setMode($, arg)
     if (arg === '') await openDash($)
     if (arg === 'status' || arg === '') await pullPlanUsage($, true)
@@ -879,6 +1104,7 @@ export const register: Register = (on, options) => {
         `purchased credit left (estimate): ${usd((await creditLeft($, cfg)).left)}`,
         `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`,
         `key: ${k.hint || 'none'} (${k.message})`,
+        `main conversation: ${await read($, mainRoute)} (now on ${(await mainOnApi($, cfg)) ? 'the API key' : 'the subscription'})`,
       ].join('\n'),
     }
   })

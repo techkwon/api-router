@@ -45,6 +45,8 @@ declare module 'claude-code' {
       bandHidden: Partial<Record<BandItem, boolean>>
       /** Whether the dashboard's balance field is open. */
       balanceEdit: boolean
+      /** This session's main-conversation route: auto (API once the plan is used up), on, off. */
+      mainRoute: 'auto' | 'on' | 'off'
     }
   }
 }
