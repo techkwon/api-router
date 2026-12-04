@@ -49,6 +49,8 @@ declare module 'claude-code' {
       mainRoute: 'auto' | 'on' | 'off'
       /** Override of the delegate option (ask, auto, off); null uses the option. */
       delegate: 'ask' | 'auto' | 'off' | null
+      /** Override of the routeLevel option (1 light, 2 normal, 3 maximum); null uses the option. */
+      routeLevel: 1 | 2 | 3 | null
     }
   }
 }

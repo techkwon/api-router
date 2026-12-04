@@ -445,3 +445,27 @@ test('delegate setting changes the routing note and survives as the override', a
   const r = await $.command.run({ command: 'api-router', args: 'status' } as never)
   expect(JSON.stringify(r)).toContain('delegate to api-worker: off')
 })
+
+test('routing level changes how much the routing note sends to the API', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  const facts = { model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: ['Agent'], outputStyle: null, traits: [] } as never
+  await $.command.run({ command: 'api-router', args: 'on' } as never)
+  const note = async () => (await $.prompt.compose(facts)).sections.map(x => x.text).join('\n')
+  expect(await note()).toContain('Routing level 2')
+  await $.command.run({ command: 'api-router', args: 'level 1' } as never)
+  expect(await note()).toContain('Routing level 1')
+  await $.command.run({ command: 'api-router', args: 'level 3' } as never)
+  expect(await note()).toContain('Routing level 3')
+  const r = await $.command.run({ command: 'api-router', args: 'status' } as never)
+  expect(JSON.stringify(r)).toContain('routing level: 3')
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+    requestId: 'api-router',
+  } as never)
+  await dash.press({ key: 'level-2' })
+  expect(await note()).toContain('Routing level 2')
+  await dash.unmount()
+})

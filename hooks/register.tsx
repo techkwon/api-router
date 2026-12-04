@@ -243,7 +243,9 @@ type Cfg = {
   promoAsOf: string
   promoGranted: string
   delegate: Delegate
+  level: Level3
 }
+type Level3 = 1 | 2 | 3
 type Delegate = 'ask' | 'auto' | 'off'
 type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 
@@ -726,6 +728,30 @@ const delegateRule = (d: Delegate) =>
       ? 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key; the person has said yes to this in advance, so do not ask. Say in one line what you handed over. '
       : 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line (e.g. "이 작업을 api-worker(API 키)로 넘길까요?"); on a no, do it here. '
 
+
+/** How much work goes to the API while routing is ON: 1 big text work only, 2 also multi-step
+ *  tool work to api-worker, 3 everything self-contained. The dashboard or a command overrides it. */
+const levelAtom = atom({ plugin: 'api-router', key: 'routeLevel' } as const, null as Level3 | null)
+async function routeLevelOf($: EngineInterface, cfg: Cfg): Promise<Level3> {
+  return (await read($, levelAtom)) ?? cfg.level
+}
+async function setLevel($: EngineInterface, l: Level3) {
+  await $.store.set('routeLevel', l)
+  await update($, levelAtom, () => l)
+}
+const STEP_LABEL: Record<Level3, string> = { 1: '가볍게', 2: '보통', 3: '최대' }
+const STEP_HINT: Record<Level3, string> = {
+  1: '큰 글 작업만 배치로',
+  2: '글 작업은 배치, 여러 단계 파일·명령 작업은 api-worker',
+  3: '혼자 끝낼 수 있는 일은 작은 것까지 전부 API로',
+}
+const levelRule = (l: Level3, d: Delegate) =>
+  l === 1
+    ? 'Routing level 1 (light): send only large text work (many items, long summaries or drafts) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. Do everything else here; use api-worker only when the person asks. '
+    : l === 2
+      ? 'Routing level 2 (normal): send self-contained text work (summaries, several items, long drafts that need no tools or files) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. ' + delegateRule(d) + 'This covers multi-step tool work that a written brief can carry. '
+      : 'Routing level 3 (maximum): send every piece of work that can be done from a written brief to the API, small ones too: text work through mcp__api-router__api_batch_submit (or mcp__api-router__api_ask when it is needed now), tool work to api-worker. ' + delegateRule(d) + 'Here you only talk with the person, decide, brief, and check what comes back. '
+
 async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) {
   const all: Record<string, { percentUsed: number; resetsAt?: string }> = { ...(await read($, limits)) }
   for (const l of list) all[l.kind] = { percentUsed: l.percentUsed, resetsAt: l.resetsAt }
@@ -988,6 +1014,7 @@ export const register: Register = (on, options) => {
     promoAsOf: String(options.promoAsOf ?? ''),
     promoGranted: String(options.promoGranted ?? ''),
     delegate: (['ask', 'auto', 'off'] as const).find(x => x === options.delegate) ?? 'ask',
+    level: ([1, 2, 3] as const).find(x => x === Number(options.routeLevel)) ?? 2,
   }
   const { promoBudget } = cfg
 
@@ -1015,6 +1042,8 @@ export const register: Register = (on, options) => {
     await update($, balance, () => seed)
     const hidden = ((await $.store.get('bandHidden')) ?? {}) as Partial<Record<BandItem, boolean>>
     await update($, bandHidden, () => hidden)
+    const lv = Number(await $.store.get('routeLevel'))
+    if (lv === 1 || lv === 2 || lv === 3) await update($, levelAtom, () => lv)
     const dg = (await $.store.get('delegate')) as Delegate | undefined
     if (dg === 'ask' || dg === 'auto' || dg === 'off') await update($, delegateAtom, () => dg)
     const saved = (await $.store.get('mode')) as RouteMode | undefined
@@ -1040,8 +1069,8 @@ export const register: Register = (on, options) => {
 
     await $.command.register({
       name: 'api-router',
-      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, delegate ask|auto|off, key, status, on, off, auto, balance <purchased> [promo]',
-      argumentHint: '[ask|batch [model] <prompt> | result <id> | delegate ask|auto|off | status | on | off | auto | key | balance <purchased> [promo]]',
+      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, level 1|2|3, delegate ask|auto|off, key, status, on, off, auto, balance <purchased> [promo]',
+      argumentHint: '[ask|batch [model] <prompt> | result <id> | level 1|2|3 | delegate ask|auto|off | status | on | off | auto | key | balance <purchased> [promo]]',
     })
 
     await $.tool.register({
@@ -1236,6 +1265,12 @@ export const register: Register = (on, options) => {
       await setBalance($, cfg, bal[1]!)
       if (bal[2]) await setPromo($, cfg, bal[2])
     }
+    const lArg = /^level\s+([123])$/.exec(arg)
+    if (lArg) {
+      const l = Number(lArg[1]) as Level3
+      await setLevel($, l)
+      return { text: `라우팅 강도: ${l} ${STEP_LABEL[l]} — ${STEP_HINT[l]} (API ON일 때만 적용, 모든 세션)` }
+    }
     const dArg = /^delegate\s+(ask|auto|off)$/.exec(arg)
     if (dArg) {
       const d = dArg[1] as Delegate
@@ -1275,6 +1310,7 @@ export const register: Register = (on, options) => {
         `purchased credit left (estimate): ${usd((await creditLeft($, cfg)).left)}`,
         `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`,
         `key: ${k.hint || 'none'} (${k.message})`,
+        `routing level: ${await routeLevelOf($, cfg)} (1 light, 2 normal, 3 maximum)`,
         `delegate to api-worker: ${await delegateOf($, cfg)} (applies while routing is ON)`,
         `main conversation: ${await read($, mainRoute)} (now on ${(await mainOnApi($, cfg)) ? 'the API key' : 'the subscription'})`,
       ].join('\n'),
@@ -1290,9 +1326,9 @@ export const register: Register = (on, options) => {
       scope: 'session' as const,
       text:
         `API routing is ON${w ? ` (weekly subscription usage ${w.percentUsed}%)` : ''}. ` +
-        'Follow the api-routing skill: send heavy, self-contained text work (bulk summaries, many questions or items, long drafts that need no tools or files) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. ' +
-        delegateRule(await delegateOf($, cfg)) +
-        'Keep back-and-forth and work that needs this conversation or other tools here. Use mcp__api-router__api_ask only when the person needs the answer right away.',
+        'Follow the api-routing skill. ' +
+        levelRule(await routeLevelOf($, cfg), await delegateOf($, cfg)) +
+        'Keep back-and-forth and work that needs this conversation or other tools here.',
     }
     return { ...r, sections: [...r.sections, section] }
   })
@@ -1561,6 +1597,7 @@ export const register: Register = (on, options) => {
     const w = await read($, weekly)
     const m = await read($, mode)
     const dg = await delegateOf($, cfg)
+    const lv = await routeLevelOf($, cfg)
     const threshold = await thresholdOf($, cfg)
     const routing = await isRouting($, cfg)
     const spent = await read($, batchSpent)
@@ -1797,6 +1834,17 @@ export const register: Register = (on, options) => {
           </Box>
           <Text color="inactive">{m === 'auto' ? '🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요' : '✋ 손으로 고정됨 · 자동으로 돌아가려면 1'}</Text>
           <Text color={m === 'auto' ? 'claude' : 'inactive'}>{`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`}</Text>
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+            <Text>📶 ON일 때 보낼 양</Text>
+            {([1, 2, 3] as const).map(l =>
+              lv === l ? (
+                <Button key={`level-${l}`} label={`✓ ${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} variant="primary" onPress={() => setLevel($, l)} />
+              ) : (
+                <Button key={`level-${l}`} label={`${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} dimColor onPress={() => setLevel($, l)} />
+              ),
+            )}
+          </Box>
+          <Text color="inactive">{`📶 ${lv} ${STEP_LABEL[lv]}: ${STEP_HINT[lv]}`}</Text>
           <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
             <Text>🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로</Text>
             {(['ask', 'auto', 'off'] as const).map((d, i) =>

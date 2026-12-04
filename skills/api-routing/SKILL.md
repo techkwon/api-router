@@ -11,6 +11,14 @@ The api-router mod gives three tools that call the Claude API with the person's 
 - `mcp__api-router__api_batch_result`: fetch a batch's results by `batch_id`.
 - `mcp__api-router__api_ask`: one immediate call at standard price. It may draw on purchased credit rather than promo credit, so prefer a batch when waiting a few minutes is fine.
 
+## How much to send: the routing level
+
+The person picks a level (dashboard z/c/v, or `/api-router level 1|2|3`); the system prompt's API routing note states the one in force. Follow it:
+
+- **1 light:** only large text work (many items, long summaries or drafts) goes to a batch. Do the rest here; use api-worker only when asked.
+- **2 normal (default):** self-contained text work goes to a batch; multi-step tool work that a written brief can carry goes to api-worker.
+- **3 maximum:** every piece of work that can be done from a written brief goes to the API, small ones too (text to a batch, or `api_ask` when needed now; tool work to api-worker). Here you only talk with the person, decide, brief, and check results.
+
 ## Route to the API
 
 - Bulk generation: many quiz items, rubric rows, feedback drafts, translations, rewrites.
