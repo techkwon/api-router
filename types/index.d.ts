@@ -37,6 +37,8 @@ declare module 'claude-code' {
       keyView: KeyView
       /** Finished batches counted into the ledger. */
       batchCount: number
+      /** Instant API calls counted: api_ask, api-worker runs, main-on-API turns. */
+      askCount: number
       /** Weekly threshold set from the dashboard; null uses the plugin option. */
       thresholdOverride: number | null
       /** When auto routing last turned on (ms), 0 if it has not this session. */

@@ -20,6 +20,8 @@ let keyDraft = ''
 const keyCheck = atom({ plugin: 'api-router', key: 'keyCheck' } as const, 'empty' as KeyCheck)
 const keyView = atom({ plugin: 'api-router', key: 'keyView' } as const, 'auto' as KeyView)
 const batchCount = atom({ plugin: 'api-router', key: 'batchCount' } as const, 0)
+// Instant calls counted: one per api_ask / /api-router ask, per api-worker run (not per step), per main-on-API turn.
+const askCount = atom({ plugin: 'api-router', key: 'askCount' } as const, 0)
 const thresholdOverride = atom({ plugin: 'api-router', key: 'thresholdOverride' } as const, null as number | null)
 const routedAt = atom({ plugin: 'api-router', key: 'routedAt' } as const, 0)
 const balance = atom({ plugin: 'api-router', key: 'balance' } as const, { amount: 0, at: 0, spentAt: 0 } as Balance)
@@ -268,6 +270,48 @@ function gauge(
       {mk >= 0 ? <Box position="absolute" top={0} left={mk} width={1} height={1} backgroundColor={INK} /> : null}
     </Box>
   )
+}
+
+// The same pill drawn as two segments (a, b) that together fill the whole track when either is > 0.
+// A non-zero share always keeps at least one cell, so a 1% slice is still seen.
+function gauge2(Box: Elements['Box'], a: number, b: number, width: number, colorA: string, colorB: string) {
+  const total = a + b
+  let cellsA = total > 0 ? Math.round((a / total) * width) : 0
+  if (a > 0 && b > 0) cellsA = Math.min(width - 1, Math.max(1, cellsA))
+  const cellsB = total > 0 ? width - cellsA : 0
+  return (
+    <Box flexDirection="row" flexShrink={0} width={width} height={1} backgroundColor={TRACK}>
+      {cellsA > 0 ? <Box width={cellsA} height={1} backgroundColor={colorA} /> : null}
+      {cellsB > 0 ? <Box width={cellsB} height={1} backgroundColor={colorB} /> : null}
+    </Box>
+  )
+}
+
+// The spend totals every view reads. $.store is the one source of truth (it is shared by sessions and
+// survives a hot reload); the atoms are per-session copies that only session.start fills, so a status
+// run in a session whose atoms were never loaded used to print $0.00. Read the store; a command handler
+// also refreshes the atoms (`sync`), a render hook must not write state, so it only reads.
+async function spendOf($: EngineInterface, sync: boolean) {
+  const n = async (key: string) => {
+    const v = Number((await $.store.get(key)) ?? 0)
+    return Number.isFinite(v) ? v : 0
+  }
+  const batch = await n('batchSpent')
+  const ask = await n('askSpent')
+  const batches = await n('batchCount')
+  const calls = await n('askCount')
+  if (!sync) return { batch, ask, batches, calls }
+  if ((await read($, batchSpent)) !== batch) await update($, batchSpent, () => batch)
+  if ((await read($, askSpent)) !== ask) await update($, askSpent, () => ask)
+  if ((await read($, batchCount)) !== batches) await update($, batchCount, () => batches)
+  if ((await read($, askCount)) !== calls) await update($, askCount, () => calls)
+  return { batch, ask, batches, calls }
+}
+
+async function countAsk($: EngineInterface) {
+  const count = Number((await $.store.get('askCount')) ?? 0) + 1
+  await $.store.set('askCount', count)
+  await update($, askCount, () => count)
 }
 
 const maskKey = (key: string) => `${key.slice(0, 10)}…${key.slice(-4)}`
@@ -543,6 +587,25 @@ async function batchResult($: EngineInterface, cfg: Cfg, id: string) {
   return `${out.join('\n\n')}\n\n(estimated batch cost ${usd(cost)})`
 }
 
+// Lowercases only the words that are keywords: the subcommand, the fixed option words
+// (on/off/auto, level, delegate, main, lang) and the model word of ask/batch. Free text (the question,
+// batch ids, balance numbers) stays as typed.
+export function normalizeCommandArg(raw: string): string {
+  const arg = raw.trim()
+  const m = /^(\S+)(?:\s+([\s\S]*))?$/.exec(arg)
+  if (!m) return arg
+  const word = m[1]!.toLowerCase()
+  const rest = m[2]
+  if (rest === undefined) return word
+  if (word === 'ask' || word === 'batch') {
+    return `${word} ${rest.replace(/^(opus|sonnet|haiku|fable)(?=\s|$)/i, x => x.toLowerCase())}`
+  }
+  if (word === 'level' || word === 'delegate' || word === 'main' || word === 'lang') {
+    return `${word} ${rest.trim().toLowerCase().replace(/\s+/g, ' ')}`
+  }
+  return `${word} ${rest}`
+}
+
 async function askOnce($: EngineInterface, cfg: Cfg, a: CallArgs & { prompt: string }) {
   const model = modelOf(a.model)
   const system = systemOf(a.system)
@@ -556,6 +619,7 @@ async function askOnce($: EngineInterface, cfg: Cfg, a: CallArgs & { prompt: str
   )
   const cost = costOf(model, m.usage, 1)
   await addSpent($, cfg, 'ask', cost)
+  await countAsk($)
   return `${textOf(m.content)}\n\n(stop: ${m.stop_reason}, estimated cost ${usd(cost)})`
 }
 
@@ -1545,6 +1609,8 @@ export const register: Register = (on, options) => {
     await update($, daily, () => days)
     const count = Number((await $.store.get('batchCount')) ?? 0)
     await update($, batchCount, () => count)
+    const calls = Number((await $.store.get('askCount')) ?? 0)
+    await update($, askCount, () => calls)
     const over = Number((await $.store.get('thresholdOverride')) ?? Number.NaN)
     if (over >= 50 && over <= 95) await update($, thresholdOverride, () => over)
     const storedPromo = (await $.store.get('promoBase')) as PromoBase | undefined
@@ -1679,6 +1745,7 @@ export const register: Register = (on, options) => {
     if (e.subagentType.endsWith(`:${WORKER}`) && r.agentId) {
       const id = r.agentId
       workerIds.add(id)
+      await countAsk($)
       const startedAt = await $.clock.now()
       await setWorkers($, cur => ({ ...cur, [id]: { description: e.description || WORKER, steps: 0, cost: 0, startedAt, lastAt: startedAt } }))
       startTick($, startedAt)
@@ -1702,6 +1769,7 @@ export const register: Register = (on, options) => {
     if (!worker && !main) return yield* next(e)
     const model = worker ? WORKER_MODEL : apiModelOf(e.model)
     const uiLang = await read($, langAtom)
+    if (main && e.index === 0) await countAsk($)
     if (main && e.index === 0) $.ui.toast(tr(await read($, langAtom), '메인 대화를 API 키로 보내는 중 (구독 대신)', 'Sending the main chat through the API key (not the subscription)'))
     const done = (answer: string, stopReason: TurnStepResult['stopReason'], toolUses: { name: string; input: unknown }[] = [], usage: TurnUsage | null = null) =>
       ({ turnId: e.turnId, index: e.index, answer, toolUses, stopReason, usage })
@@ -1823,7 +1891,7 @@ export const register: Register = (on, options) => {
   })
 
   on('command.run', { command: 'api-router' }, async ($, e) => {
-    const arg = String(e.args ?? '').trim()
+    const arg = normalizeCommandArg(String(e.args ?? ''))
     await applyOverrides($, cfg)
     const lang = await read($, langAtom)
     const t = (ko: string, en: string) => tr(lang, ko, en)
@@ -1935,8 +2003,7 @@ export const register: Register = (on, options) => {
     if (arg === 'status' || arg === '') await pullPlanUsage($, true)
     const threshold = await thresholdOf($, cfg)
     const w = await read($, weekly)
-    const b = await read($, batchSpent)
-    const a = await read($, askSpent)
+    const { batch: b, ask: a } = await spendOf($, true)
     const k = await read($, keyStatus)
     const now = await $.clock.now()
     const noReading = t('아직 못 읽었어요', 'no reading yet')
@@ -2304,9 +2371,7 @@ export const register: Register = (on, options) => {
     const lv = await routeLevelOf($, cfg)
     const threshold = await thresholdOf($, cfg)
     const routing = await isRouting($, cfg)
-    const spent = await read($, batchSpent)
-    const asked = await read($, askSpent)
-    const batches = await read($, batchCount)
+    const { batch: spent, ask: asked, batches, calls } = await spendOf($, false)
     const days = await read($, daily)
     const k = await read($, keyStatus)
     const now = await $.clock.now()
@@ -2427,6 +2492,7 @@ export const register: Register = (on, options) => {
     const barMax = Math.max(6, G - 20)
     const labelW = 10
     const spendTotal = spent + asked
+    const instantPct = spendTotal > 0 ? Math.round((asked / spendTotal) * 100) : 0
     const keyColor = k.state === 'ok' ? 'success' : k.state === 'error' ? 'error' : k.state === 'saved' ? 'suggestion' : 'warning'
     const step = k.state === 'none' ? 1 : k.hint ? 3 : 2
     const stepMark = (n: number) => (n < step ? '✓' : n === step ? '▶' : '·')
@@ -2682,10 +2748,10 @@ export const register: Register = (on, options) => {
           {head('routing', '🚀', t('라우팅 요약', 'Routing summary'))}
           <Box flexDirection="row" gap={2}>
             <Text>
-              {t('배치', 'Batches')} <Text weight="bold">{t(`${batches}건`, `${batches}`)}</Text>
+              {t(calls > 0 ? `즉시 호출 ${calls}회` : '즉시 호출', calls > 0 ? `Instant ${calls} ${calls === 1 ? 'call' : 'calls'}` : 'Instant')} <Text weight="bold">{`~${usd(asked)}`}</Text>
             </Text>
             <Text>
-              {t('배치 지출', 'Batch spend')} <Text weight="bold">{`~${usd(spent)}`}</Text>
+              {t(`배치 ${batches}건`, `Batch ${batches}`)} <Text weight="bold">{`~${usd(spent)}`}</Text>
             </Text>
             <Text color="success">
               {t('아낀 돈', 'Saved')} <Text weight="bold">{`~${usd(spent)}`}</Text>
@@ -2693,11 +2759,11 @@ export const register: Register = (on, options) => {
           </Box>
           {spendTotal > 0 ? (
             <Box flexDirection="row" gap={1} alignItems="center">
-              {gauge(Box, spent / spendTotal, barMax, MINT)}
-              <Text color="inactive">{t(`배치 ${Math.round((spent / spendTotal) * 100)}% · 즉시 ${Math.round((asked / spendTotal) * 100)}%`, `Batch ${Math.round((spent / spendTotal) * 100)}% · Instant ${Math.round((asked / spendTotal) * 100)}%`)}</Text>
+              {gauge2(Box, asked, spent, barMax, SKY, MINT)}
+              <Text color="inactive">{t(`즉시 ${instantPct}% · 배치 ${100 - instantPct}%`, `Instant ${instantPct}% · Batch ${100 - instantPct}%`)}</Text>
             </Box>
           ) : null}
-          <Text color="inactive">{t(`아낀 돈 = 정가 대비 배치 반값 기준 · 즉시 호출 ~${usd(asked)} · 실제 청구는 콘솔 기준 (모두 추정)`, `Saved = half price for batches vs. list price · instant calls ~${usd(asked)} · the console bill is what counts (all estimates)`)}</Text>
+          <Text color="inactive">{t('아낀 돈 = 배치를 정가 대비 반값으로 보낸 만큼 · 모두 추정, 실제 청구는 콘솔 기준', 'Saved = half price on batch vs list price · all estimates; the Console is the source of truth')}</Text>
         </Box>
 
         {sectionRow('settings', t('④ 설정', '④ Settings'), `${MODE_LABEL[m]} · ${lv} ${stepLabel(lv)} · ${delegateLabel(dg)}`)}

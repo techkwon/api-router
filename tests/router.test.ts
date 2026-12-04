@@ -1,6 +1,6 @@
 import { expect, mock, test as baseTest } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import { parseAppleLanguages, pickLang, syncPrompt } from '../hooks/register'
+import { normalizeCommandArg, parseAppleLanguages, pickLang, syncPrompt } from '../hooks/register'
 
 // Fake key built at runtime so no source line holds a full key-shaped literal (secret scanners).
 const fakeKey = (tail = '') => 'sk-ant-' + 'test-FAKE-KEY-' + 'x'.repeat(20) + tail
@@ -1504,4 +1504,94 @@ test('/api-router sync: the prompt for the model, and the answer in ko and en', 
   expect(en).not.toMatch(HANGUL)
   expect(en).toMatch(/sync my API balance from the console|Asked Claude/)
   expect(await runCmd($, 'help')).toContain('sync')
+})
+
+test('command words are case-insensitive and trimmed; free text is kept as typed', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const bodies: string[] = []
+  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  on('http.fetch', (_$, e) => {
+    bodies.push(String((e.init as { body?: unknown } | undefined)?.body ?? ''))
+    return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 2 } }) } }
+  })
+  const plain = await runCmd($, 'status')
+  expect(plain).not.toContain('알 수 없는 명령')
+  expect(await runCmd($, 'STATUS')).toBe(plain)
+  expect(await runCmd($, ' Status ')).toBe(plain)
+  // The fixed option words too.
+  expect(await runCmd($, 'LANG EN')).toContain('English')
+  expect(await runCmd($, '  Level 3 ')).toContain('Routing level: 3')
+  expect(await runCmd($, 'DELEGATE AUTO')).toContain('Delegate to api-worker')
+  expect(await runCmd($, 'Main Off')).toContain('stays on the subscription')
+  expect(await runCmd($, 'bogus')).toContain('Unknown command')
+  // The question text of ask is not lowercased, and the model word is.
+  const ask = await runCmd($, 'ask OPUS Hello World')
+  expect(ask).toContain('pong')
+  expect(bodies[0]).toContain('claude-opus')
+  expect(bodies[0]).toContain('Hello World')
+  expect(bodies[0]).not.toContain('hello world')
+  // Pure helper: keeps the text, ids and numbers untouched.
+  expect(normalizeCommandArg(' ASK Opus  Mixed CASE text ')).toBe('ask opus  Mixed CASE text')
+  expect(normalizeCommandArg('Batch Hello There')).toBe('batch Hello There')
+  expect(normalizeCommandArg('RESULT msgbatch_AbC123')).toBe('result msgbatch_AbC123')
+  expect(normalizeCommandArg('Balance $50.00 80')).toBe('balance $50.00 80')
+  expect(normalizeCommandArg('')).toBe('')
+})
+
+// ---- Routing summary card: instant first, two-segment split, and status/dashboard agree ----
+
+for (const lang of ['ko', 'en'] as const) {
+  test(`routing summary (${lang}): instant spend first, 90%/10% split, and status shows the same figures`, { options: { ...MINE, uiLanguage: lang } }, async ($, on) => {
+    mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+    // No startSession: the atoms were never loaded, so only the store holds the totals.
+    mock.store(on, { askSpent: 9, batchSpent: 1, askCount: 42, batchCount: 3, daily: { '2026-12-04': 10 } })
+    mock.env(on, { HOME: '/home/test' })
+    if (lang === 'en') await $.command.run({ command: 'api-router', args: 'lang en' } as never)
+    const status = String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
+    const dash = await $.ui.mount({
+      plugin: 'api-router', surface: 'desktop', component: 'Pane',
+      props: { title: 'API Router', isFocused: true, bodyColumns: 90, placement: 'dock' }, requestId: 'api-router',
+    } as never)
+    const card = await drawnText(dash)
+    const flat = card.replace(/"/g, '')
+    if (lang === 'ko') {
+      expect(status).toContain('배치 지출(추정): $1.00 / 즉시 호출(추정): $9.00')
+      expect(card).toContain('즉시 호출 42회')
+      expect(card).toContain('배치 3건')
+      expect(card).toContain('즉시 90% · 배치 10%')
+      expect(card).toContain('아낀 돈 = 배치를 정가 대비 반값으로 보낸 만큼 · 모두 추정, 실제 청구는 콘솔 기준')
+    } else {
+      expect(status).toContain('batch spent (est.): $1.00 / immediate calls (est.): $9.00')
+      expect(card).toContain('Instant 42 calls')
+      expect(card).toContain('Batch 3')
+      expect(card).toContain('Instant 90% · Batch 10%')
+      expect(card).toContain('Saved = half price on batch vs list price · all estimates; the Console is the source of truth')
+      expect(card).not.toMatch(HANGUL)
+    }
+    // Instant is written before batch in the bold row.
+    expect(flat.indexOf('~$9.00')).toBeGreaterThan(-1)
+    expect(flat.indexOf('~$9.00')).toBeLessThan(flat.indexOf('~$1.00'))
+    expect(card).not.toContain('배치 지출')
+    await dash.unmount()
+  })
+}
+
+test('instant calls are counted per ask and per api-worker run, not per step', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 10 } }) } }))
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'worker-1' }))
+  await $.command.run({ command: 'api-router', args: 'ask haiku one' } as never)
+  await $.command.run({ command: 'api-router', args: 'ask haiku two' } as never)
+  await $.agent.spawn({ prompt: 'x', description: 'job', subagentType: 'api-router:api-worker' } as never)
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' }, requestId: 'api-router',
+  } as never)
+  expect(await drawnText(dash)).toContain('즉시 호출 3회')
+  await dash.unmount()
 })
