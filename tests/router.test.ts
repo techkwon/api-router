@@ -1,6 +1,6 @@
 import { expect, mock, test as baseTest } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import { parseAppleLanguages, pickLang } from '../hooks/register'
+import { parseAppleLanguages, pickLang, syncPrompt } from '../hooks/register'
 
 // Fake key built at runtime so no source line holds a full key-shaped literal (secret scanners).
 const fakeKey = (tail = '') => 'sk-ant-' + 'test-FAKE-KEY-' + 'x'.repeat(20) + tail
@@ -1373,4 +1373,107 @@ test('with uiLanguage en the key pane has no Hangul once a key is on file: saved
   await clean('confirm')
   expect(await keyPane.find({ type: 'Text', text: /Delete the saved key/ })).toBeDefined()
   await keyPane.unmount()
+})
+
+// api_set_balance / /api-router sync. Figures are made up (12.34 / 56.78) and built at runtime.
+const SETTING = { credit: 12.34, promo: 56.78, promoTotal: 100, promoExpires: '2026-12-11T00:00:00+09:00' } as const
+const callSet = ($: { tool: { call: (x: never) => Promise<unknown> } }, input: Record<string, unknown>) =>
+  $.tool.call({ tool: 'mcp__api-router__api_set_balance', ...input } as never)
+
+test('api_set_balance sets both baselines, the promo total and expiry; status, band and dashboard use them', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  // No promoBudget / promoExpires options: the tool's values stand in for them.
+  const before = await runCmd($, 'status')
+  expect(before).not.toContain('프로모 남은 금액')
+  const r = await callSet($, SETTING)
+  const out = JSON.stringify(r)
+  expect(out).toContain('$12.34')
+  expect(out).toContain('$56.78')
+  expect(out).toContain('$100.00')
+  expect(out).toContain('D-7')
+  const status = await runCmd($, 'status')
+  expect(status).toContain('프로모 남은 금액(추정): $56.78, D-7')
+  expect(status).toContain('구매 크레딧 남은 금액(추정): $12.34')
+  const band = await $.ui.mount({ plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 160 } } as never)
+  expect(JSON.stringify(await band.drawn())).toContain('12.34')
+  await band.unmount()
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+    requestId: 'api-router',
+  } as never)
+  await dash.press({ key: 'sec-credit' })
+  expect(await dash.find({ type: 'Text', text: /콘솔 잔액 \$12\.34/ })).toBeDefined()
+  expect(await dash.find({ type: 'Text', text: /프로모 ~\$56\.78 · D-7/ })).toBeDefined()
+  expect(await dash.find({ type: 'Text', text: /\/api-router sync/ })).toBeDefined()
+  await dash.unmount()
+})
+
+test('api_set_balance beats the options and works with only credit', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  await callSet($, { credit: 12.34 })
+  let status = await runCmd($, 'status')
+  expect(status).toContain('구매 크레딧 남은 금액(추정): $12.34')
+  expect(status).toContain('D-7')
+  await callSet($, { credit: 12.34, promo: 56.78, promoExpires: '2026-12-20T00:00:00+09:00' })
+  status = await runCmd($, 'status')
+  expect(status).toContain('프로모 남은 금액(추정): $56.78, D-16')
+})
+
+test('api_set_balance rejects bad input and changes nothing', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  await callSet($, { credit: 12.34 })
+  const bads: Record<string, unknown>[] = [
+    {},
+    { credit: -1 },
+    { credit: Number.NaN },
+    { credit: Number.POSITIVE_INFINITY },
+    { credit: '12.34' },
+    { credit: 12.34, promo: -5 },
+    { credit: 12.34, promo: Number.NaN },
+    { credit: 12.34, promoTotal: -100 },
+    { credit: 12.34, promo: 60, promoTotal: 50 },
+    { credit: 12.34, promoExpires: 'not a date' },
+    { credit: 99, promoExpires: '' },
+    { credit: 99, promoExpires: 20261211 },
+  ]
+  for (const bad of bads) {
+    const r = JSON.stringify(await callSet($, bad))
+    expect(r, JSON.stringify(bad)).toMatch(/Nothing was set/)
+  }
+  const status = await runCmd($, 'status')
+  expect(status).toContain('구매 크레딧 남은 금액(추정): $12.34')
+  expect(status).not.toContain('$99.00')
+})
+
+test('/api-router sync: the prompt for the model, and the answer in ko and en', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  // The prompt text the command hands to the model.
+  const kp = syncPrompt('ko')
+  const ep = syncPrompt('en')
+  for (const p of [kp, ep]) {
+    expect(p).toContain('api_set_balance')
+    expect(p).toContain('platform.claude.com/settings/billing')
+  }
+  expect(kp).toMatch(HANGUL)
+  expect(ep).not.toMatch(HANGUL)
+  expect(ep).toContain('read only the purchased credit balance')
+  // A command run by a plugin is not typed by the person, so the host refuses the prompt and the
+  // command answers with what to say to Claude; typed by the person it answers that Claude was asked.
+  const ko = await runCmd($, 'sync')
+  expect(ko).toMatch(HANGUL)
+  expect(ko).toMatch(/콘솔 잔액 맞춰줘|Claude에게/)
+  await runCmd($, 'lang en')
+  const en = await runCmd($, 'sync')
+  expect(en).not.toMatch(HANGUL)
+  expect(en).toMatch(/sync my API balance from the console|Asked Claude/)
+  expect(await runCmd($, 'help')).toContain('sync')
 })

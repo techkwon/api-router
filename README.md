@@ -26,6 +26,7 @@ claude plugin install api-router --marketplace techkwon/api-router
 2. **잔액:** 콘솔 결제 페이지(platform.claude.com/settings/billing)에 보이는 값을 넣습니다.
    - `/api-router balance <구매 크레딧> [프로모 크레딧]` 예: `/api-router balance 50.00 80.00`
    - 또는 대시보드에서 `b`(콘솔 값 맞추기)
+   - 또는 `/api-router sync`: Claude가 콘솔 결제 페이지에서 **구매 크레딧 잔액과 프로모 크레딧(남은 금액·총액·만료일) 숫자만** 읽어 맞춥니다. 로그인이 필요하면 직접 로그인하고, 결제 수단·주소·이름 등 다른 내용은 읽거나 저장하지 않습니다.
 3. **프로모션 크레딧이 있으면** `/plugin configure api-router@techkwon`에서 `promoBudget`(지급액), `promoGranted`·`promoExpires`(지급일·만료일)를 넣습니다. 0이면 프로모 부분은 숨겨집니다.
 
 ## 사용법
@@ -38,6 +39,7 @@ claude plugin install api-router --marketplace techkwon/api-router
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <질문>` | 모델 없이 바로 API 호출 (구독을 다 써도 동작) |
 | `/api-router batch [모델] <질문>` | 배치 1건 보내기 |
 | `/api-router result <배치 번호>` | 배치 결과 받기 |
+| `/api-router sync` | Claude가 브라우저로 콘솔 결제 페이지를 열어 잔액을 맞춤 (숫자만 읽고, 로그인은 직접 합니다) |
 | `/api-router level 1` / `2` / `3` | API ON일 때 보낼 양: 큰 글 작업만 / 글 작업+여러 단계 파일 작업(기본) / 오퍼레이터 방식: 코드 작성까지 전부 api-worker로 (대시보드 z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | API ON일 때 파일·명령 작업을 api-worker에 넘기는 방식: 먼저 묻기 / 묻지 않고 넘기기 / 안 넘기기 (대시보드 q·w·e) |
 | `/api-router main on` / `off` / `auto` | 이 세션의 메인 대화를 API 키로 보내기 / 구독만 쓰기 / 자동(한도 100%가 되면 API, 초기화되면 구독) |

@@ -360,6 +360,15 @@ async function bumpThreshold($: EngineInterface, cfg: Cfg, delta: number) {
   await $.store.set('thresholdOverride', value)
 }
 
+// api_set_balance stores the promo total and expiry it read off the console in $.store (a mod cannot
+// write its options). The Cfg reader prefers those over the options, so the band, dashboard and status use them.
+async function applyOverrides($: EngineInterface, cfg: Cfg) {
+  const budget = await $.store.get('promoBudgetOverride')
+  if (typeof budget === 'number' && Number.isFinite(budget) && budget >= 0) cfg.promoBudget = budget
+  const expires = await $.store.get('promoExpiresOverride')
+  if (typeof expires === 'string' && Number.isFinite(Date.parse(expires))) cfg.promoExpires = expires
+}
+
 // An empty or unreadable promoExpires means the promo has no expiry: daysLeft is Infinity then (never -1).
 const hasExpiry = (cfg: Cfg) => Number.isFinite(Date.parse(cfg.promoExpires))
 const daysLeft = (cfg: Cfg, now: number) => {
@@ -1064,6 +1073,13 @@ const STEP_HINT: Record<Level3, string> = {
   2: '글 작업은 배치, 여러 단계 파일·명령 작업은 api-worker',
   3: '오퍼레이터 방식: 메인은 판단·확인만, 코드 작성과 에이전트 호출까지 전부 api-worker로',
 }
+// The prompt /api-router sync hands to the model.
+export const syncPrompt = (lang: Lang) =>
+  tr(
+    lang,
+    'API 잔액 맞추기: 브라우저로 Claude 콘솔 결제 페이지(https://platform.claude.com/settings/billing)를 열고, 구매 크레딧 잔액과 프로모 크레딧(남은 금액·총액·만료일) 숫자만 읽은 뒤 api_set_balance를 한 번 호출해 주세요. 로그인이 필요하면 제가 직접 로그인하도록 안내해 주세요(계정 정보는 입력하지 말아 주세요).',
+    'Sync API balances: open the Claude Console billing page (https://platform.claude.com/settings/billing) in a browser, read only the purchased credit balance and the promotional credit remaining/total/expiry, then call api_set_balance once. Ask me to sign in if needed (never type credentials).',
+  )
 const usageText = (lang: Lang) =>
   [
     tr(lang, '/api-router 명령', '/api-router commands'),
@@ -1075,6 +1091,7 @@ const usageText = (lang: Lang) =>
     tr(lang, '  batch [모델] <질문> — 배치 1건 보내기', '  batch [model] <question> — send one batch'),
     tr(lang, '  result <배치 번호> — 배치 결과 받기', '  result <batch id> — fetch a batch result'),
     tr(lang, '  balance <구매 크레딧> [프로모 크레딧] — 콘솔 잔액 맞추기', '  balance <purchased credit> [promo credit] — match the console balance'),
+    tr(lang, '  sync — Claude가 콘솔 결제 페이지에서 숫자만 읽어 잔액 맞추기', '  sync — Claude reads only the numbers off the console billing page and sets the balances'),
     tr(lang, '  level 1|2|3 — API ON일 때 보낼 양', '  level 1|2|3 — how much to send while API is ON'),
     tr(lang, '  delegate ask|auto|off — 파일·명령 작업을 api-worker에 넘기는 방식', '  delegate ask|auto|off — how file and command work goes to api-worker'),
     tr(lang, '  main on|off|auto — 이 세션의 메인 대화 경로', "  main on|off|auto — this session's main chat route"),
@@ -1203,6 +1220,7 @@ async function promoBaseOf($: EngineInterface, cfg: Cfg): Promise<PromoBase> {
 // A hot reload skips session.start: fix the first promo baseline from a hook that may write,
 // so later batches come off it instead of each read starting from the current ledger.
 async function ensurePromoBase($: EngineInterface, cfg: Cfg) {
+  await applyOverrides($, cfg)
   const first = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0), Number((await $.store.get('askSpent')) ?? 0))
   if (!stands((await $.store.get('promoBase')) as PromoBase | undefined, first)) {
     await $.store.set('promoBase', first)
@@ -1279,6 +1297,49 @@ async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
   await $.store.set('promoBase', next)
   await update($, promoBase, () => next)
   return true
+}
+
+// api_set_balance: the console figures the model read off the billing page, validated, then set the way
+// the dashboard's b and /api-router balance set them (purchased and promo baselines as of now).
+type BalanceInput = { credit?: unknown; promo?: unknown; promoTotal?: unknown; promoExpires?: unknown }
+const isMoney = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
+async function setBalances($: EngineInterface, cfg: Cfg, e: BalanceInput): Promise<string> {
+  const bad: string[] = []
+  if (!isMoney(e.credit)) bad.push('credit must be a finite number >= 0 (USD)')
+  if (e.promo !== undefined && !isMoney(e.promo)) bad.push('promo must be a finite number >= 0 (USD)')
+  if (e.promoTotal !== undefined && !isMoney(e.promoTotal)) bad.push('promoTotal must be a finite number >= 0 (USD)')
+  if (e.promoExpires !== undefined && (typeof e.promoExpires !== 'string' || !Number.isFinite(Date.parse(e.promoExpires)))) {
+    bad.push('promoExpires must be a parseable ISO date or date-time, e.g. 2026-12-11T00:00:00+09:00')
+  }
+  if (isMoney(e.promo) && isMoney(e.promoTotal) && e.promo > e.promoTotal) bad.push('promo cannot be larger than promoTotal')
+  if (bad.length) throw new Error(`Nothing was set. ${bad.join('; ')}.`)
+  await applyOverrides($, cfg)
+  const credit = e.credit as number
+  const promo = e.promo as number | undefined
+  let total = e.promoTotal as number | undefined
+  // A promo larger than the known total means the total is at least that much.
+  if (total === undefined && promo !== undefined && promo > cfg.promoBudget) total = promo
+  if (total !== undefined) {
+    await $.store.set('promoBudgetOverride', total)
+    cfg.promoBudget = total
+  }
+  if (typeof e.promoExpires === 'string') {
+    await $.store.set('promoExpiresOverride', e.promoExpires)
+    cfg.promoExpires = e.promoExpires
+  }
+  await ensurePromoBase($, cfg)
+  await setBalance($, cfg, String(credit))
+  if (promo !== undefined) await setPromo($, cfg, String(promo))
+  await markPromoExpiry($, cfg)
+  const now = await $.clock.now()
+  return [
+    `Set as of now: purchased credit ${usd(credit)}`,
+    promo !== undefined ? `promo credit left ${usd(promo)}` : null,
+    total !== undefined ? `promo total ${usd(total)}` : null,
+    typeof e.promoExpires === 'string' ? `promo expires ${e.promoExpires} (${dayText(cfg, daysLeft(cfg, now), 'en')})` : null,
+  ]
+    .filter(Boolean)
+    .join(', ') + '.'
 }
 
 async function toggleBalanceEdit($: EngineInterface) {
@@ -1389,9 +1450,10 @@ export const register: Register = (on, options) => {
     level: ([1, 2, 3] as const).find(x => x === Number(options.routeLevel)) ?? 2,
     uiLanguage: (['auto', 'ko', 'en'] as const).find(x => x === options.uiLanguage) ?? 'auto',
   }
-  const { promoBudget } = cfg
 
   on('session.start', async ($, e, next) => {
+    await applyOverrides($, cfg)
+    const { promoBudget } = cfg
     // A reload drops the timers and module variables but not this atom: clear what it left behind.
     await setWorkers($, cur => cur, true)
     tickOn = false
@@ -1450,8 +1512,8 @@ export const register: Register = (on, options) => {
 
     await $.command.register({
       name: 'api-router',
-      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, level 1|2|3, delegate ask|auto|off, lang auto|ko|en, key, status, on, off, auto, balance <purchased> [promo]',
-      argumentHint: '[ask|batch [model] <prompt> | result <id> | level 1|2|3 | delegate ask|auto|off | lang auto|ko|en | status | on | off | auto | key | balance <purchased> [promo]]',
+      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, level 1|2|3, delegate ask|auto|off, lang auto|ko|en, key, status, on, off, auto, balance <purchased> [promo], sync',
+      argumentHint: '[ask|batch [model] <prompt> | result <id> | level 1|2|3 | delegate ask|auto|off | lang auto|ko|en | status | on | off | auto | key | balance <purchased> [promo] | sync]',
     })
 
     await $.tool.register({
@@ -1508,6 +1570,23 @@ export const register: Register = (on, options) => {
           max_tokens: { type: 'number', description: 'Default 16000' },
         },
         required: ['prompt'],
+      },
+      isDeferred: false,
+    })
+
+    await $.tool.register({
+      name: 'api_set_balance',
+      description:
+        'Use this when the user asks to sync API balances from the Claude Console. Open https://platform.claude.com/settings/billing in whatever browser tool this session has (the desktop app\'s built-in browser, Claude in Chrome, or another browser tool). If a sign-in page appears, ask the user to sign in themselves and never type credentials. Read ONLY these numbers: the purchased credit balance; the promotional credit remaining, its total, and its expiry date. Never read out, store or repeat the billing address, payment method, names or any other page content. Then call this tool once with those numbers.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          credit: { type: 'number', minimum: 0, description: 'Purchased credit balance in USD' },
+          promo: { type: 'number', minimum: 0, description: 'Total promotional credit remaining in USD' },
+          promoTotal: { type: 'number', minimum: 0, description: 'Total promotional credit granted, in USD' },
+          promoExpires: { type: 'string', description: 'Promo expiry as an ISO date or date-time, e.g. 2026-12-11T00:00:00+09:00' },
+        },
+        required: ['credit'],
       },
       isDeferred: false,
     })
@@ -1665,6 +1744,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'api-router' }, async ($, e) => {
     const arg = String(e.args ?? '').trim()
+    await applyOverrides($, cfg)
     const lang = await read($, langAtom)
     const t = (ko: string, en: string) => tr(lang, ko, en)
     if (arg === 'key') {
@@ -1686,6 +1766,16 @@ export const register: Register = (on, options) => {
         return { text: `${sent}\n${t('결과 보기', 'See the result')}: /api-router result ${batchId}` }
       } catch (err) {
         return { text: `${t('API 호출 실패', 'API call failed')}: ${String((err as Error).message ?? err)}` }
+      }
+    }
+    if (arg === 'sync') {
+      // Mechanism: $.prompt.submit with `consent` starts a model turn from this typed command (the model then
+      // browses and calls api_set_balance). If the host refuses it, the text below tells the person what to say.
+      try {
+        await $.prompt.submit({ text: syncPrompt(lang), asUser: true, consent: 'Typed /api-router sync' })
+        return { text: t('Claude에게 콘솔 잔액 맞추기를 맡겼어요. 숫자만 읽고, 로그인이 필요하면 직접 해 주세요.', 'Asked Claude to sync the balances from the console. Only the numbers are read; sign in yourself if asked.') }
+      } catch {
+        return { text: t('Claude에게 "콘솔 잔액 맞춰줘"라고 말하세요. (숫자만 읽고, 로그인은 직접 합니다)', 'Ask Claude: "sync my API balance from the console". (Only the numbers are read; you sign in yourself.)') }
       }
     }
     const res = /^result\s+(msgbatch_[A-Za-z0-9]+)$/.exec(arg)
@@ -1836,6 +1926,16 @@ export const register: Register = (on, options) => {
     }
   })
 
+  // Setting the figures is the person's own bookkeeping, not API spend, so it works whether routing is ON or OFF.
+  // The tool name is cast: the generated claude-code-mcp types list a tool only after the next save with the server connected.
+  on('tool.run', { tool: 'mcp__api-router__api_set_balance' as never }, async ($, input) => {
+    try {
+      return reply(await setBalances($, cfg, input as unknown as BalanceInput))
+    } catch (err) {
+      return denyOf(err)
+    }
+  })
+
   on('tool.run', { tool: 'mcp__api-router__api_batch_result' }, async ($, input) => {
     const e = input as unknown as Record<string, unknown>
     try {
@@ -1861,6 +1961,8 @@ export const register: Register = (on, options) => {
   // Status strip above the prompt: a status pill, pastel Box gauges, a routing chip, two Buttons.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
+    await applyOverrides($, cfg)
+    const { promoBudget } = cfg
     const { Box, Text, Button } = $.ui.resolve(e)
     const cols = e.props.bodyColumns
     const w = await read($, weekly)
@@ -2097,6 +2199,8 @@ export const register: Register = (on, options) => {
 
   // Dashboard pane: a hero card with the weekly figure, then pastel cards of Box gauges.
   on('ui.render', { component: 'Pane', requestId: DASH }, async ($, e) => {
+    await applyOverrides($, cfg)
+    const { promoBudget } = cfg
     const { Box, Text, Button, Link, Input } = $.ui.resolve(e)
     const lang = await read($, langAtom)
     const t = (ko: string, en: string) => tr(lang, ko, en)
@@ -2288,6 +2392,7 @@ export const register: Register = (on, options) => {
             <Box flexDirection="row" gap={1} alignItems="center">
               <Button key="balance-edit" label={t('✏️ 콘솔 값 맞추기 (b)', '✏️ Match console (b)')} hotkey="b" onPress={() => toggleBalanceEdit($)} />
               <Link key="billing" href={BILLING_URL} label={t('💳 콘솔에서 확인 ↗', '💳 Check in console ↗')} />
+              <Text color="inactive">{t('또는 /api-router sync', 'or /api-router sync')}</Text>
             </Box>
           )}
         </Box>

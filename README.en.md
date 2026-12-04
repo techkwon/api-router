@@ -28,6 +28,7 @@ In the desktop app, click **+** next to the prompt → Plugins → Add marketpla
 2. **Balance:** Enter the values shown on the console billing page (platform.claude.com/settings/billing).
    - `/api-router balance <purchased credit> [promo credit]` Example: `/api-router balance 50.00 80.00`
    - Or press `b` in the dashboard (sync with console values)
+   - Or `/api-router sync`: Claude reads **only the numbers** from the console billing page (purchased credit balance, and promo credit remaining, total and expiry) and sets them. If a sign-in is needed you sign in yourself; the payment method, address, names and anything else on the page are not read or stored.
 3. **If you have promotional credit,** enter `promoBudget` (amount granted) and `promoGranted` / `promoExpires` (grant date and expiry date) in `/plugin configure api-router@techkwon`. If it is 0, the promo portion is hidden.
 
 ## Usage
@@ -40,6 +41,7 @@ In the desktop app, click **+** next to the prompt → Plugins → Add marketpla
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <question>` | Call the API right away with no model turn (works even when your subscription is used up) |
 | `/api-router batch [model] <question>` | Send one batch request |
 | `/api-router result <batch id>` | Retrieve batch results |
+| `/api-router sync` | Claude opens the console billing page in a browser and sets the balances (only the numbers are read; you sign in yourself) |
 | `/api-router level 1` / `2` / `3` | How much to send when API is ON: large writing tasks only / writing tasks + multi-step file tasks (default) / operator mode: all execution, code included, to api-worker (dashboard z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | How file and command tasks are handed to api-worker when API is ON: ask first / hand off without asking / don't hand off (dashboard q·w·e) |
 | `/api-router main on` / `off` / `auto` | Send this session's main conversation through your API key / use the subscription only / auto (API when the limit reaches 100%, back to the subscription after it resets) |

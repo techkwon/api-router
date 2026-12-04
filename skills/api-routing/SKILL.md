@@ -51,6 +51,15 @@ Tell the person the batch id and that you will check it. Call `api_batch_result`
 
 Never print or echo the API key. If a tool says the key file is missing, tell the person the path it named and ask them to put the key there.
 
+## Syncing balances from the Console
+
+When the person asks to sync the API balances from the Claude Console (or runs `/api-router sync`):
+
+- Open https://platform.claude.com/settings/billing in whatever browser tool this session has (the desktop app's built-in browser, Claude in Chrome, or another browser tool).
+- If a sign-in page appears, ask the person to sign in themselves. Never type credentials.
+- Read ONLY these numbers: the purchased credit balance; the promotional credit remaining, its total, and its expiry date. Never read out, store or repeat the billing address, payment method, names or any other page content.
+- Call `mcp__api-router__api_set_balance` once with `credit`, and `promo`, `promoTotal`, `promoExpires` (ISO date-time) when the page shows them. Then confirm the values it returned in one line.
+
 ## When the subscription is used up
 
 The model cannot run then, so these tools cannot be called. The person can still reach the API with commands that need no model turn:

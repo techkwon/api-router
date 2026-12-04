@@ -1,6 +1,6 @@
 {
   "name": "api-router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Shows Claude subscription usage (5-hour, weekly, per-model), and routes heavy text work to the Claude API (Message Batches) with your own API key, with API credit and promo credit estimates.",
   "types": "./types/index.d.ts",
   "userConfig": {
