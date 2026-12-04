@@ -36,7 +36,7 @@ claude plugin install api-router --marketplace techkwon/api-router
 | `/api-router status` | 사용량·잔액 요약 |
 | `/api-router on` / `off` / `auto` | API 보내기 켜기·끄기·자동(주간 기준 % 이상이면 켜짐) |
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <질문>` | 모델 없이 바로 API 호출 (구독을 다 써도 동작) |
-| `/api-router batch [모델] <질문>` | 배치 1건 보내기 (프로모 크레딧 먼저 사용) |
+| `/api-router batch [모델] <질문>` | 배치 1건 보내기 |
 | `/api-router result <배치 번호>` | 배치 결과 받기 |
 | `/api-router level 1` / `2` / `3` | API ON일 때 보낼 양: 큰 글 작업만 / 글 작업+여러 단계 파일 작업(기본) / 오퍼레이터 방식: 코드 작성까지 전부 api-worker로 (대시보드 z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | API ON일 때 파일·명령 작업을 api-worker에 넘기는 방식: 먼저 묻기 / 묻지 않고 넘기기 / 안 넘기기 (대시보드 q·w·e) |

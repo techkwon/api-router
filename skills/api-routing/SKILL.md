@@ -7,9 +7,9 @@ description: Decide which work to send to the Claude API (Message Batches or one
 
 The api-router mod gives three tools that call the Claude API with the person's API key:
 
-- `mcp__api-router__api_batch_submit`: many self-contained text tasks at once, half price, results in minutes. Billed to the API account and the kind of usage its promo credit covers.
+- `mcp__api-router__api_batch_submit`: many self-contained text tasks at once, half price, results in minutes. Billed to the API account; API usage draws on promo credit first, then purchased credit.
 - `mcp__api-router__api_batch_result`: fetch a batch's results by `batch_id`.
-- `mcp__api-router__api_ask`: one immediate call at standard price. It may draw on purchased credit rather than promo credit, so prefer a batch when waiting a few minutes is fine.
+- `mcp__api-router__api_ask`: one immediate call at standard price. API usage draws on promo credit first, then purchased credit, so prefer a batch (half price) when waiting a few minutes is fine.
 
 ## How much to send: the routing level
 
@@ -55,7 +55,7 @@ Never print or echo the API key. If a tool says the key file is missing, tell th
 
 The model cannot run then, so these tools cannot be called. The person can still reach the API with commands that need no model turn:
 
-- `/api-router ask [opus|sonnet|haiku|fable] <prompt>`: one immediate call (purchased credit).
+- `/api-router ask [opus|sonnet|haiku|fable] <prompt>`: one immediate call (promo credit first, then purchased).
 - `/api-router batch [model] <prompt>`: one batch item (promo credit first); it prints the batch id.
 - `/api-router result <batch id>`: the batch's text once it has ended.
 

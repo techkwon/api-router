@@ -38,7 +38,7 @@ In the desktop app, click **+** next to the prompt → Plugins → Add marketpla
 | `/api-router status` | Summary of usage and balance |
 | `/api-router on` / `off` / `auto` | Turn API routing on, off, or auto (turns on when weekly usage reaches the threshold %) |
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <question>` | Call the API right away with no model turn (works even when your subscription is used up) |
-| `/api-router batch [model] <question>` | Send one batch request (promo credit is used first) |
+| `/api-router batch [model] <question>` | Send one batch request |
 | `/api-router result <batch id>` | Retrieve batch results |
 | `/api-router level 1` / `2` / `3` | How much to send when API is ON: large writing tasks only / writing tasks + multi-step file tasks (default) / operator mode: all execution, code included, to api-worker (dashboard z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | How file and command tasks are handed to api-worker when API is ON: ask first / hand off without asking / don't hand off (dashboard q·w·e) |

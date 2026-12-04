@@ -15,8 +15,8 @@ export type BandItem = 'status' | 'weekly' | 'fivehour' | 'fable' | 'credit' | '
 
 /** The console credit balance the person last read off, and the tracked spend at that moment. */
 export type Balance = { amount: number; at: number; spentAt: number; src?: string }
-/** The promo credit the person last read off the console, and the batch spend at that moment. */
-export type PromoBase = { amount: number; at: number; batchAt: number; src?: string }
+/** The promo credit the person last read off the console, and the batch and immediate-call spend at that moment (a missing askAt counts as 0). spentAtExpiry is the promo's spend when it was first seen expired; after that the promo absorbs no more. */
+export type PromoBase = { amount: number; at: number; batchAt: number; askAt?: number; spentAtExpiry?: number; src?: string }
 
 /** One running api-worker agent: its task, the steps answered from the API so far and what they cost. */
 export type WorkerRun = { description: string; steps: number; cost: number; startedAt: number; doneAt?: number }
@@ -42,7 +42,7 @@ declare module 'claude-code' {
       limits: Record<string, { percentUsed: number; resetsAt?: string }>
       /** Console credit balance baseline; remaining = amount - (spent since). */
       balance: Balance
-      /** Console promo credit baseline; remaining = amount - (batch spend since). */
+      /** Console promo credit baseline; remaining = amount - (batch + immediate spend since). */
       promoBase: PromoBase
       /** Which band items are turned off (absent: shown). */
       bandHidden: Partial<Record<BandItem, boolean>>

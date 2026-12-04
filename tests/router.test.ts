@@ -429,6 +429,62 @@ test('commands reach the API with no model turn, even with routing OFF', async (
   expect(urls).toEqual(['https://api.anthropic.com/v1/messages', 'https://api.anthropic.com/v1/messages/batches'])
 })
 
+test('immediate calls draw on the promo first; only the overflow lowers purchased credit', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  // Opus input is $4 per million tokens: 5M input tokens cost $20 per call.
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 5_000_000, output_tokens: 0 } }) } }))
+  const status = async () => String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
+  const ask = () => $.command.run({ command: 'api-router', args: 'ask opus ping' } as never)
+  let text = await status()
+  expect(text).toContain('promo left (estimate): $80.00')
+  expect(text).toContain('purchased credit left (estimate): $50.00')
+  await ask()
+  text = await status()
+  expect(text).toContain('promo left (estimate): $60.00')
+  expect(text).toContain('purchased credit left (estimate): $50.00')
+  expect(text).toContain('immediate calls (est.): $20.00')
+  await ask()
+  await ask()
+  text = await status()
+  expect(text).toContain('promo left (estimate): $20.00')
+  expect(text).toContain('purchased credit left (estimate): $50.00')
+  // $100 spent in all: the promo's $80 is gone and the last $20 came out of purchased credit.
+  await ask()
+  await ask()
+  text = await status()
+  expect(text).toContain('promo left (estimate): $0.00')
+  expect(text).toContain('purchased credit left (estimate): $30.00')
+})
+
+test('after the promo expires, new spend lowers purchased credit by its full amount', { options: MINE }, async ($, on) => {
+  const clock = mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  // Opus input is $4 per million tokens: 5M input tokens cost $20 per call.
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 5_000_000, output_tokens: 0 } }) } }))
+  const status = async () => String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
+  const ask = () => $.command.run({ command: 'api-router', args: 'ask opus ping' } as never)
+  await ask()
+  let text = await status()
+  expect(text).toContain('promo left (estimate): $60.00')
+  expect(text).toContain('purchased credit left (estimate): $50.00')
+  // The promo expires on 12-11 with $60 still unspent; what it had absorbed ($20) stays absorbed.
+  await clock.advance(8 * 86_400_000)
+  text = await status()
+  expect(text).toContain('promo left (estimate): $0.00')
+  expect(text).toContain('purchased credit left (estimate): $50.00')
+  await ask()
+  text = await status()
+  expect(text).toContain('purchased credit left (estimate): $30.00')
+  await ask()
+  text = await status()
+  expect(text).toContain('purchased credit left (estimate): $10.00')
+})
+
 test('a baseline saved from empty options gives way once the options are filled in', { options: MINE }, async ($, on) => {
   mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
   // What an install saved when it first loaded with no options set.

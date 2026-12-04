@@ -327,7 +327,9 @@ const daysLeft = (cfg: Cfg, now: number) => {
   return !Number.isFinite(ms) || ms <= 0 ? -1 : Math.ceil(ms / 86_400_000)
 }
 
-async function addSpent($: EngineInterface, which: 'batch' | 'ask', amount: number) {
+async function addSpent($: EngineInterface, cfg: Cfg, which: 'batch' | 'ask', amount: number) {
+  // Fix the promo baseline before this spend lands, so it counts against it (a hot reload skips session.start).
+  await ensurePromoBase($, cfg)
   const storeKey = which === 'batch' ? 'batchSpent' : 'askSpent'
   const total = Number((await $.store.get(storeKey)) ?? 0) + amount
   await $.store.set(storeKey, total)
@@ -435,7 +437,7 @@ async function batchResult($: EngineInterface, cfg: Cfg, id: string) {
   const claim = await $.store.set(`counted:${id}`, 1, { ifVersion: 0 })
   const legacy = ((await $.store.get('countedBatches')) ?? []) as string[]
   if (claim.isSet && !legacy.includes(id)) {
-    await addSpent($, 'batch', cost)
+    await addSpent($, cfg, 'batch', cost)
     const count = Number((await $.store.get('batchCount')) ?? 0) + 1
     await $.store.set('batchCount', count)
     await update($, batchCount, () => count)
@@ -457,7 +459,7 @@ async function askOnce($: EngineInterface, cfg: Cfg, a: CallArgs & { prompt: str
     }, { timeoutMs: 600_000 }),
   )
   const cost = costOf(model, m.usage, 1)
-  await addSpent($, 'ask', cost)
+  await addSpent($, cfg, 'ask', cost)
   return `${textOf(m.content)}\n\n(stop: ${m.stop_reason}, estimated cost ${usd(cost)})`
 }
 
@@ -859,17 +861,24 @@ async function recheckKey($: EngineInterface, cfg: Cfg) {
 
 // Remaining console credit: the balance last read off the console, less what
 // this mod has tracked since (batch + immediate calls). An estimate.
-// Batches draw on the promo first (checked on the console 2026-12-04: a $0.11 batch left
-// the purchased balance untouched); immediate calls and batch spend past it hit purchased credit.
-const purchasedSpent = (p: PromoBase, batch: number, ask: number) => ask + Math.max(0, batch - p.batchAt - p.amount)
+// All API usage (batches and immediate calls alike) draws on the promo first, as Anthropic bills it
+// (checked on the console 2026-12-04: a $0.11 batch left the purchased balance untouched); only the
+// spend past the promo amount hits purchased credit. Spend is measured since the promo baseline
+// (batchAt / askAt), so the figure only grows and balance.spentAt markers subtract cleanly.
+// With no promo budget there is nothing to absorb, so everything since the baseline is purchased.
+// Once the promo has expired it absorbs only what it had absorbed by then (spentAtExpiry, fixed by
+// markPromoExpiry from an event hook): later spend is purchased in full. The figure stays monotonic.
+const promoSpent = (p: PromoBase, batch: number, ask: number) => batch - p.batchAt + (ask - (p.askAt ?? 0))
+const purchasedSpent = (p: PromoBase, batch: number, ask: number, promoOn: boolean) =>
+  Math.max(0, promoSpent(p, batch, ask) - (promoOn ? Math.min(p.amount, p.spentAtExpiry ?? p.amount) : 0))
 // The console figure from the options when set (read after any batch already in the ledger,
 // so batchAt is the ledger's total at first load), else the full budget from the grant.
 const promoSrc = (cfg: Cfg) => `${cfg.promoBudget}|${cfg.promoGranted}|${cfg.promoBalance}|${cfg.promoAsOf}`
 const creditSrc = (cfg: Cfg) => `${cfg.creditBalance}|${cfg.creditAsOf}`
-const defaultPromo = (cfg: Cfg, batchNow = 0): PromoBase =>
+const defaultPromo = (cfg: Cfg, batchNow = 0, askNow = 0): PromoBase =>
   Number.isFinite(cfg.promoBalance) && Date.parse(cfg.promoAsOf)
-    ? { amount: cfg.promoBalance, at: Date.parse(cfg.promoAsOf), batchAt: batchNow, src: promoSrc(cfg) }
-    : { amount: cfg.promoBudget, at: Date.parse(cfg.promoGranted) || 0, batchAt: 0, src: promoSrc(cfg) }
+    ? { amount: cfg.promoBalance, at: Date.parse(cfg.promoAsOf), batchAt: batchNow, askAt: askNow, src: promoSrc(cfg) }
+    : { amount: cfg.promoBudget, at: Date.parse(cfg.promoGranted) || 0, batchAt: 0, askAt: 0, src: promoSrc(cfg) }
 const defaultBalance = (cfg: Cfg, spentAt = 0): Balance => ({
   amount: cfg.creditBalance,
   at: Date.parse(cfg.creditAsOf) || 0,
@@ -885,21 +894,37 @@ async function promoBaseOf($: EngineInterface, cfg: Cfg): Promise<PromoBase> {
   if (p.at !== 0 || p.amount !== 0) return p
   // Not loaded yet (before session.start): the stored baseline, else the option.
   const stored = (await $.store.get('promoBase')) as PromoBase | undefined
-  const fresh = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0))
+  const fresh = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0), Number((await $.store.get('askSpent')) ?? 0))
   return stands(stored, fresh) ? stored : fresh
 }
 // A hot reload skips session.start: fix the first promo baseline from a hook that may write,
 // so later batches come off it instead of each read starting from the current ledger.
 async function ensurePromoBase($: EngineInterface, cfg: Cfg) {
-  const first = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0))
-  if (stands((await $.store.get('promoBase')) as PromoBase | undefined, first)) return
-  await $.store.set('promoBase', first)
-  await update($, promoBase, () => first)
+  const first = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0), Number((await $.store.get('askSpent')) ?? 0))
+  if (!stands((await $.store.get('promoBase')) as PromoBase | undefined, first)) {
+    await $.store.set('promoBase', first)
+    await update($, promoBase, () => first)
+  }
+  await markPromoExpiry($, cfg)
+}
+// Note the promo's spend the first time it is seen expired (never from a render). It is called before a
+// spend lands, so the marker is what the promo had absorbed. Cleared again if the expiry moves out.
+async function markPromoExpiry($: EngineInterface, cfg: Cfg, base?: PromoBase): Promise<PromoBase> {
+  const p = base ?? (await promoBaseOf($, cfg))
+  if (cfg.promoBudget <= 0) return p
+  const expired = daysLeft(cfg, await $.clock.now()) < 0
+  if (expired === (p.spentAtExpiry !== undefined)) return p
+  const next: PromoBase = { ...p }
+  if (expired) next.spentAtExpiry = Math.max(0, promoSpent(p, await read($, batchSpent), await read($, askSpent)))
+  else delete next.spentAtExpiry
+  await $.store.set('promoBase', next)
+  await update($, promoBase, () => next)
+  return next
 }
 async function promoLeft($: EngineInterface, cfg: Cfg, now: number) {
   if (cfg.promoBudget <= 0 || daysLeft(cfg, now) < 0) return 0
   const p = await promoBaseOf($, cfg)
-  return Math.max(0, p.amount - ((await read($, batchSpent)) - p.batchAt))
+  return Math.max(0, p.amount - promoSpent(p, await read($, batchSpent), await read($, askSpent)))
 }
 async function creditLeft($: EngineInterface, cfg: Cfg) {
   let b = await read($, balance)
@@ -909,7 +934,7 @@ async function creditLeft($: EngineInterface, cfg: Cfg) {
     const fresh = defaultBalance(cfg)
     b = stands(stored, fresh) ? stored : fresh
   }
-  const spentNow = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent))
+  const spentNow = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent), cfg.promoBudget > 0)
   return { left: Math.min(b.amount, Math.max(0, b.amount - (spentNow - b.spentAt))), at: b.at }
 }
 
@@ -919,7 +944,7 @@ async function setBalance($: EngineInterface, cfg: Cfg, raw: string) {
     $.ui.toast('Enter the balance as a number, e.g. 50.00')
     return
   }
-  const spentAt = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent))
+  const spentAt = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent), cfg.promoBudget > 0)
   const b: Balance = { amount, at: await $.clock.now(), spentAt }
   await $.store.set('balance', b)
   await update($, balance, () => b)
@@ -935,11 +960,15 @@ async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
   const batch = await read($, batchSpent)
   const ask = await read($, askSpent)
   const old = await promoBaseOf($, cfg)
-  const next: PromoBase = { amount, at: await $.clock.now(), batchAt: batch }
+  const on = cfg.promoBudget > 0
+  const now = await $.clock.now()
+  const next: PromoBase = { amount, at: now, batchAt: batch, askAt: ask }
+  // A promo entered after its expiry has absorbed nothing yet and takes no more spend.
+  if (on && daysLeft(cfg, now) < 0) next.spentAtExpiry = 0
   // Keep the purchased figure where it was: rebase its marker by the change in overflow.
   const bal = await read($, balance)
   if (bal.at !== 0 || bal.amount !== 0) {
-    const moved: Balance = { ...bal, spentAt: bal.spentAt + purchasedSpent(next, batch, ask) - purchasedSpent(old, batch, ask) }
+    const moved: Balance = { ...bal, spentAt: bal.spentAt + purchasedSpent(next, batch, ask, on) - purchasedSpent(old, batch, ask, on) }
     await $.store.set('balance', moved)
     await update($, balance, () => moved)
   }
@@ -1067,13 +1096,14 @@ export const register: Register = (on, options) => {
     const over = Number((await $.store.get('thresholdOverride')) ?? Number.NaN)
     if (over >= 50 && over <= 95) await update($, thresholdOverride, () => over)
     const storedPromo = (await $.store.get('promoBase')) as PromoBase | undefined
-    const freshPromo = defaultPromo(cfg, b)
+    const freshPromo = defaultPromo(cfg, b, a)
     const promo = stands(storedPromo, freshPromo) ? storedPromo : freshPromo
     // Keep the baseline, so spending before a restart still counts against it.
     if (promo !== storedPromo) await $.store.set('promoBase', promo)
     await update($, promoBase, () => promo)
+    const marked = await markPromoExpiry($, cfg, promo)
     const storedBalance = (await $.store.get('balance')) as Balance | undefined
-    const freshBalance = defaultBalance(cfg, purchasedSpent(promo, b, a))
+    const freshBalance = defaultBalance(cfg, purchasedSpent(marked, b, a, promoBudget > 0))
     const seed = stands(storedBalance, freshBalance) ? storedBalance : freshBalance
     if (seed !== storedBalance) await $.store.set('balance', seed)
     await update($, balance, () => seed)
@@ -1113,7 +1143,7 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'api_batch_submit',
       description:
-        'Send self-contained text tasks to the Claude Message Batches API using the API key (half price, billed to the API account and eligible for its promo credit). Each item is answered independently with no tools or files, so put everything the model needs in the prompt. Results usually arrive within minutes; fetch them with api_batch_result.',
+        'Send self-contained text tasks to the Claude Message Batches API using the API key (half price, billed to the API account; API usage draws on promo credit first, then purchased credit). Each item is answered independently with no tools or files, so put everything the model needs in the prompt. Results usually arrive within minutes; fetch them with api_batch_result.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1154,7 +1184,7 @@ export const register: Register = (on, options) => {
     await $.tool.register({
       name: 'api_ask',
       description:
-        'One immediate Messages API call with the API key, for a self-contained text task that cannot wait for a batch. Billed to the API account at standard price; this may draw on purchased credit rather than promo credit.',
+        'One immediate Messages API call with the API key, for a self-contained text task that cannot wait for a batch. Billed to the API account at standard price; this API usage draws on promo credit first, then purchased credit.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1248,7 +1278,7 @@ export const register: Register = (on, options) => {
       return yield* fail(err instanceof Error ? err.message : String(err))
     }
     const stepCost = costOf(model, m.usage, 1)
-    await addSpent($, 'ask', stepCost)
+    await addSpent($, cfg, 'ask', stepCost)
     if (worker && e.agentId) {
       const id = e.agentId
       const startedAt = await $.clock.now()
@@ -1740,7 +1770,7 @@ export const register: Register = (on, options) => {
     const bal = loadedBal.at === 0 && loadedBal.amount === 0 ? defaultBalance(cfg) : loadedBal
     const editingBalance = await read($, balanceEdit)
     const open = await read($, dashOpen)
-    const sinceSpent = Math.max(0, purchasedSpent(promoAt, spent, asked) - bal.spentAt)
+    const sinceSpent = Math.max(0, purchasedSpent(promoAt, spent, asked, promoBudget > 0) - bal.spentAt)
     const balDate = bal.at ? `${String(kst(bal.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(bal.at).getUTCDate()).padStart(2, '0')}` : '?'
 
     const statusChip = (
@@ -1849,7 +1879,7 @@ export const register: Register = (on, options) => {
           </Box>
           {gauge(Box, bal.amount > 0 ? credit.left / bal.amount : 0, G, SKY)}
           {open.credit ? <Text color="inactive">{`콘솔 잔액 ${usd(bal.amount)} (${balDate} 확인) − 그 뒤 쓴 돈 ~${usd(sinceSpent)} · 추정`}</Text> : null}
-          {open.credit && promoBudget > 0 ? <Text color="inactive">{`💗 프로모 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} · 배치는 프로모부터 써요`}</Text> : null}
+          {open.credit && promoBudget > 0 ? <Text color="inactive">{`💗 프로모 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} · API 사용은 프로모부터 써요`}</Text> : null}
           {!open.credit ? null : editingBalance ? (
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text>구매 크레딧 $</Text>
@@ -1885,7 +1915,7 @@ export const register: Register = (on, options) => {
             <Text weight="bold" size="title" tabular>
               {`~${usd(left)}`}
             </Text>
-            <Text color="inactive">{`남았어요 / ${usd(promoBudget)} · 콘솔 ${usd(promoAt.amount)} (${String(kst(promoAt.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(promoAt.at).getUTCDate()).padStart(2, '0')}) − 그 뒤 배치 ~${usd(Math.max(0, spent - promoAt.batchAt))}`}</Text>
+            <Text color="inactive">{`남았어요 / ${usd(promoBudget)} · 콘솔 ${usd(promoAt.amount)} (${String(kst(promoAt.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(promoAt.at).getUTCDate()).padStart(2, '0')}) − 그 뒤 API ~${usd(Math.max(0, promoSpent(promoAt, spent, asked)))}`}</Text>
           </Box>
           <Box flexDirection="row" gap={1} alignItems="center">
             <Box width={labelW} flexShrink={0}>
