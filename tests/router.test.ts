@@ -585,11 +585,15 @@ test('folded sections keep one graph and a summary line; the button opens and fo
   // Folded by default: summary lines and one graph per section are there, the details are not.
   expect(await has(/5시간 – · 주간 –/)).toBe(true)
   expect(await has(/⏱ 5시간/)).toBe(true)
-  expect(await has(/최근 7일 API 지출/)).toBe(true)
+  expect(await has(/라우팅 요약/)).toBe(true)
+  expect(await has(/최근 7일 API 지출/)).toBe(false)
   expect(await has(/남은 API 크레딧/)).toBe(true)
   expect(await has(/Fable 주간/)).toBe(false)
   expect(await has(/7일 합계/)).toBe(false)
   expect(await has(/콘솔 잔액/)).toBe(false)
+  // MINE has promo left, so the folded ② leads with the promo card and hides the purchased-credit card.
+  expect(await has(/^프로모 크레딧$/)).toBe(true)
+  expect(await has(/^남은 API 크레딧$/)).toBe(false)
   expect(await has(/ON일 때 보낼 양/)).toBe(false)
   expect(await dash.find({ type: 'Button', key: 'sec-usage' })).toBeDefined()
   await dash.press({ key: 'sec-usage' })
@@ -599,9 +603,54 @@ test('folded sections keep one graph and a summary line; the button opens and fo
   await dash.press({ key: 'sec-credit' })
   expect(await has(/콘솔 잔액/)).toBe(true)
   await dash.press({ key: 'sec-route' })
+  expect(await has(/최근 7일 API 지출/)).toBe(true)
   expect(await has(/7일 합계/)).toBe(true)
+  expect(await has(/라우팅 요약/)).toBe(true)
   await dash.press({ key: 'sec-usage' })
   expect(await has(/Fable 주간/)).toBe(false)
   expect(await has(/⏱ 5시간/)).toBe(true)
+  await dash.unmount()
+})
+
+const mountPane = ($: any) =>
+  $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+    requestId: 'api-router',
+  } as never)
+
+test('folded ② leads with the promo while it is left', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.env(on, { HOME: '/home/test' })
+  mock.store(on)
+  const dash = await mountPane($)
+  const has = async (text: RegExp) => (await dash.find({ type: 'Text', text })) !== undefined
+  expect(await has(/^프로모 크레딧$/)).toBe(true)
+  expect(await has(/^~\$80\.00$/)).toBe(true)
+  expect(await has(/프로모 ~\$80\.00 · API ~\$50\.00/)).toBe(true)
+  expect(await has(/콘솔 잔액/)).toBe(false)
+  expect(await has(/^남은 API 크레딧$/)).toBe(false)
+  expect(await has(/배치는 프로모부터/)).toBe(false)
+  expect(await has(/D-\d+/)).toBe(false)
+  // Opened: the full promo card comes first, then the purchased-credit card.
+  await dash.press({ key: 'sec-credit' })
+  const txt = JSON.stringify(await dash.drawn())
+  expect(txt.indexOf('프로모 크레딧')).toBeGreaterThan(-1)
+  expect(txt.indexOf('프로모 크레딧')).toBeLessThan(txt.indexOf('콘솔 잔액'))
+  await dash.unmount()
+})
+
+test('folded ② switches to the API credit once the promo is used up', { options: { ...MINE, promoBalance: 0 } }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.env(on, { HOME: '/home/test' })
+  // The console reads $0.00 of promo left; the purchased credit is still $50.
+  mock.store(on)
+  const dash = await mountPane($)
+  const has = async (text: RegExp) => (await dash.find({ type: 'Text', text })) !== undefined
+  expect(await has(/^남은 API 크레딧$/)).toBe(true)
+  expect(await has(/^~\$50\.00$/)).toBe(true)
+  expect(await has(/API ~\$50\.00 · 프로모 소진/)).toBe(true)
+  expect(await has(/^프로모 크레딧$/)).toBe(false)
+  expect(await has(/콘솔 잔액/)).toBe(false)
   await dash.unmount()
 })

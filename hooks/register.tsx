@@ -1866,7 +1866,19 @@ export const register: Register = (on, options) => {
           )}
         </Box>
     )
-    const promoCard = (
+    // The promo is spent first, so it leads while any is left (an expired grant counts as 0 left).
+    const promoLead = promoBudget > 0 && left > 0
+    const promoCard = !open.credit ? (
+      <Box key="card-promo" flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
+          <Box flexDirection="row" gap={1} alignItems="flex-end">
+            {head('promo', '💗', '프로모 크레딧')}
+            <Text weight="bold" size="title" tabular>
+              {`~${usd(left)}`}
+            </Text>
+          </Box>
+          {gauge(Box, leftFrac, G, PINK)}
+        </Box>
+    ) : (
       <Box key="card-promo" flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
             {head('promo', '💗', '프로모 크레딧')}
@@ -1995,11 +2007,23 @@ export const register: Register = (on, options) => {
         </Box>
         ) : null}
 
-        {sectionRow('credit', '② 남은 API 크레딧', `~${usd(left + credit.left)}${promoBudget > 0 ? ` · 프로모 ~${usd(left)}` : ''}`)}
-        {creditCard}
-        {open.credit && promoBudget > 0 ? promoCard : null}
+        {sectionRow(
+          'credit',
+          '② 남은 API 크레딧',
+          promoLead
+            ? `프로모 ~${usd(left)} · API ~${usd(credit.left)}`
+            : `API ~${usd(credit.left)}${promoBudget > 0 ? ' · 프로모 소진' : ''}`,
+        )}
+        {open.credit
+          ? promoLead
+            ? [promoCard, creditCard]
+            : [creditCard, promoBudget > 0 ? promoCard : null]
+          : promoLead
+            ? promoCard
+            : creditCard}
 
         {sectionRow('route', '③ 라우팅 (API로 보낸 일)', `7일 지출 ~${usd(week)}`)}
+        {open.route ? (
         <Box flexDirection="column" borderStyle="round" borderColor={SKY} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
             {head('dashboard', '📊', '최근 7일 API 지출')}
@@ -2026,10 +2050,10 @@ export const register: Register = (on, options) => {
               </Box>
             )
           })}
-          {open.route ? <Text color="inactive">{`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`}</Text> : null}
+          <Text color="inactive">{`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`}</Text>
         </Box>
+        ) : null}
 
-        {open.route ? (
         <Box flexDirection="column" borderStyle="round" borderColor={MINT} paddingX={2}>
           {head('routing', '🚀', '라우팅 요약')}
           <Box flexDirection="row" gap={2}>
@@ -2051,7 +2075,6 @@ export const register: Register = (on, options) => {
           ) : null}
           <Text color="inactive">{`아낀 돈 = 정가 대비 배치 반값 기준 · 즉시 호출 ~${usd(asked)} · 실제 청구는 콘솔 기준 (모두 추정)`}</Text>
         </Box>
-        ) : null}
 
         {sectionRow('settings', '④ 설정', `${MODE_LABEL[m]} · ${lv} ${STEP_LABEL[lv]} · ${DELEGATE_LABEL[dg]}`)}
         {open.settings ? (
