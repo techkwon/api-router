@@ -37,6 +37,14 @@ const BAND_ITEMS: { id: BandItem; label: string; icon: IconName }[] = [
   { id: 'key', label: '키 버튼', icon: 'key' },
   { id: 'dash', label: '대시보드 버튼', icon: 'dashboard' },
 ]
+// The band's figures in the mode's order: API ON leads with the API money left,
+// OFF with the Claude plan's usage (5-hour, weekly, Fable, as the dashboard lists them).
+const bandFigures = (routing: boolean): BandItem[] =>
+  routing
+    ? ['promo', 'credit', 'weekly', 'fivehour', 'fable', 'status']
+    : ['fivehour', 'weekly', 'fable', 'status', 'credit', 'promo']
+// The whole row as it reads left to right: the switch, the figures, the routing chip, the buttons.
+const bandOrder = (routing: boolean): BandItem[] => ['switch', ...bandFigures(routing), 'routing', 'key', 'dash']
 const promoBase = atom({ plugin: 'api-router', key: 'promoBase' } as const, { amount: 0, at: 0, batchAt: 0 } as PromoBase)
 const balanceEdit = atom({ plugin: 'api-router', key: 'balanceEdit' } as const, false)
 
@@ -978,64 +986,77 @@ export const register: Register = (on, options) => {
         <Text>{emoji}</Text>
       )
 
-    // Spend the row's cells on the parts in order of worth; what does not fit is left out.
+    // Convenience first: the API switch always opens the row and the key and dashboard
+    // buttons always close it, so the controls never move. Between them the figures follow
+    // the mode: API ON leads with the API money left, OFF with the Claude plan's usage.
+    // Cells go to items in order of worth; what does not fit is left out.
     // Emoji are counted wide, with slack for a font that draws one wider.
-    // With API ON what matters is the API money left; with it OFF, the Claude plan's usage.
     const autoLeft = 100 - threshold
     const autoShort = `🤖 ${autoLeft}%↓`
     const autoLong = `🤖 주간 ${autoLeft}% 남으면 API`
+    const wins = windowsOf(await read($, limits))
+    const fiveH = wins[0]!
+    const fable = wins[2]!
+    const miniText = (x: Win) => `${x.icon}${x.short} ${x.reading ? `${Math.round(x.reading.percentUsed)}%` : '–'}`
+    const figs = bandFigures(routing)
     let used = 2
-    if (shown('weekly')) used += cellWidth(LEVEL_EMOJI[level]) + 1 + cellWidth(pctText) + 2
-    if (shown('routing')) used += cellWidth(chipShort) + 4
-    if (shown('key')) used += cellWidth(keyLabel) + (needKey ? 6 : 4)
-    if (shown('switch')) used += cellWidth(switchLabel) + 6
     const take = (cost: number) => {
       if (used + cost > cols) return false
       used += cost
       return true
     }
-    const wins = windowsOf(await read($, limits))
-    const fiveH = wins[0]!
-    const fable = wins[2]!
-    const miniText = (x: Win) => `${x.icon}${x.short} ${x.reading ? `${Math.round(x.reading.percentUsed)}%` : '–'}`
-    const showDash = shown('dash') && take(7)
-    let showPromo = false
-    let showCredit = false
-    let showFive = false
-    let showFable = false
-    let showFace = false
+    const cost: Record<BandItem, number> = {
+      switch: cellWidth(switchLabel) + 6,
+      key: cellWidth(keyLabel) + (needKey ? 6 : 4),
+      dash: 7,
+      promo: cfg.promoBudget > 0 ? 3 + cellWidth(promoText) + 2 : Infinity,
+      credit: cellWidth(creditText) + 2,
+      weekly: cellWidth(LEVEL_EMOJI[level]) + 1 + cellWidth(pctText) + 2,
+      fivehour: cellWidth(miniText(fiveH)) + 2,
+      // Claude Code hands mods only the 5-hour and weekly windows; Fable shows once a reading of it arrives.
+      fable: fable.reading !== null ? cellWidth(miniText(fable)) + 2 : Infinity,
+      status: cellWidth(face) + 6,
+      routing: cellWidth(chipShort) + 4,
+    }
+    // Worth after the controls: the mode's first three figures, the dashboard button,
+    // the rest of the figures, then the routing chip.
+    const worth: BandItem[] = [...figs.slice(0, 3), 'dash', ...figs.slice(3), 'routing']
+    // The switch and the key button stay whenever they are switched on, however narrow the row.
+    const on_ = new Set<BandItem>()
+    for (const id of ['switch', 'key'] as const) {
+      if (!shown(id)) continue
+      used += cost[id]
+      on_.add(id)
+    }
+    for (const id of worth) if (!on_.has(id) && shown(id) && take(cost[id])) on_.add(id)
+    const has = (id: BandItem) => on_.has(id)
+    // Extras widen what is already there, in the same spirit: the mode's own figures first.
+    const showAuto = m === 'auto' && has('switch') && take(cellWidth(autoShort) + 2)
+    const promoExtras = () => {
+      showPromoGauge = has('promo') && take(9)
+      showDays = has('promo') && take(cellWidth(dText) + 3)
+    }
+    const planExtras = () => {
+      showWeekGauge = has('weekly') && take(11)
+      showMiniGauges = (has('fivehour') || has('fable')) && take(has('fivehour') && has('fable') ? 16 : 8)
+    }
+    let showPromoGauge = false
+    let showDays = false
     let showWeekGauge = false
     let showMiniGauges = false
-    const apiFirst = () => {
-      showPromo = shown('promo') && cfg.promoBudget > 0 && take(3 + cellWidth(promoText) + 2)
-      showCredit = shown('credit') && take(cellWidth(creditText) + 2)
-    }
-    const planFirst = () => {
-      showFive = shown('fivehour') && take(cellWidth(miniText(fiveH)) + 2)
-      // Claude Code hands mods only the 5-hour and weekly windows; Fable shows once a reading of it arrives.
-      showFable = shown('fable') && fable.reading !== null && take(cellWidth(miniText(fable)) + 2)
-      // The status pill comes before the gauge: the band keeps it when the row is tight.
-      showFace = shown('status') && take(cellWidth(face) + 6)
-      showWeekGauge = shown('weekly') && take(11)
-      showMiniGauges = (showFive || showFable) && take(showFive && showFable ? 16 : 8)
-    }
     if (routing) {
-      apiFirst()
-      planFirst()
+      promoExtras()
+      planExtras()
     } else {
-      planFirst()
-      apiFirst()
+      planExtras()
+      promoExtras()
     }
-    const showAuto = m === 'auto' && shown('switch') && take(cellWidth(autoShort) + 2)
-    const showPromoGauge = showPromo && take(9)
-    const showDays = showPromo && take(cellWidth(dText) + 3)
     const longAuto = showAuto && take(cellWidth(autoLong) - cellWidth(autoShort))
-    const longChip = shown('routing') && take(cellWidth(chipLong) - cellWidth(chipShort))
-    const longDash = showDash && take(cellWidth(' 대시보드'))
-    const showReset = shown('weekly') && resetText !== '' && take(cellWidth(resetText) + 3)
+    const showReset = has('weekly') && resetText !== '' && take(cellWidth(resetText) + 3)
+    const longChip = has('routing') && take(cellWidth(chipLong) - cellWidth(chipShort))
+    const longDash = has('dash') && take(cellWidth(' 대시보드'))
     const weekWidth = showWeekGauge && take(6) ? 16 : 10
 
-    // The plan's windows read in the order the dashboard lists them: 5-hour, weekly, Fable.
     const mini = (x: Win) => (
       <Box key={`mini-${x.short}`} flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
         {icon(x.icon === '🪶' ? 'fable' : 'fivehour', x.icon)}
@@ -1045,32 +1066,31 @@ export const register: Register = (on, options) => {
         </Text>
       </Box>
     )
-    const planPart = (
-      <Box key="plan" flexDirection="row" gap={2} alignItems="center" flexShrink={0}>
-        {showFace ? (
-          <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0} paddingX={1} backgroundColor={LEVEL_FILL[level]}>
+    const figure = (id: BandItem) => {
+      if (!has(id)) return null
+      if (id === 'fivehour') return mini(fiveH)
+      if (id === 'fable') return mini(fable)
+      if (id === 'status')
+        return (
+          <Box key="status" flexDirection="row" gap={1} alignItems="center" flexShrink={0} paddingX={1} backgroundColor={LEVEL_FILL[level]}>
             {Svg && ICONS[STATUS_ICON[mood]] ? icon(STATUS_ICON[mood], '') : null}
             <Text color={INK} weight="bold">{Svg && ICONS[STATUS_ICON[mood]] ? face : `● ${face}`}</Text>
           </Box>
-        ) : null}
-        {showFive ? mini(fiveH) : null}
-        <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
-          {shown('weekly') ? icon('weekly', LEVEL_EMOJI[level]) : null}
-          {showWeekGauge ? gauge(Box, pct / 100, weekWidth, LEVEL_FILL[level], threshold / 100) : null}
-          {shown('weekly') ? (
+        )
+      if (id === 'weekly')
+        return (
+          <Box key="weekly" flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
+            {icon('weekly', LEVEL_EMOJI[level])}
+            {showWeekGauge ? gauge(Box, pct / 100, weekWidth, LEVEL_FILL[level], threshold / 100) : null}
             <Text color={LEVEL_TEXT[level]} weight="bold" tabular>
               {pctText}
             </Text>
-          ) : null}
-          {showReset ? <Text color="inactive">{`· ${resetText}`}</Text> : null}
-        </Box>
-        {showFable ? mini(fable) : null}
-      </Box>
-    )
-    const apiPart = (
-      <Box key="api" flexDirection="row" gap={2} alignItems="center" flexShrink={0}>
-        {showPromo ? (
-          <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
+            {showReset ? <Text color="inactive">{`· ${resetText}`}</Text> : null}
+          </Box>
+        )
+      if (id === 'promo')
+        return (
+          <Box key="promo" flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
             {icon('promo', '💗')}
             {showPromoGauge ? gauge(Box, left / promoBudget, 8, PINK) : null}
             <Text weight="semibold" tabular>
@@ -1082,22 +1102,34 @@ export const register: Register = (on, options) => {
               </Text>
             ) : null}
           </Box>
-        ) : null}
-        {showCredit ? (
-          <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
+        )
+      if (id === 'credit')
+        return (
+          <Box key="credit" flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
             {icon('credit', '💳')}
             <Text weight="bold" color={credit.left < 5 ? 'error' : undefined} tabular>
               {creditText.slice('💳 '.length)}
             </Text>
           </Box>
-        ) : null}
-      </Box>
-    )
+        )
+      return null
+    }
 
     return (
       <Box flexDirection="row" gap={2} alignItems="center">
-        {routing ? [apiPart, planPart] : [planPart, apiPart]}
-        {!shown('routing') ? null : routing ? (
+        {has('switch') ? (
+          <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
+            {Svg && ICONS[routing ? 'apion' : 'apioff'] ? icon(routing ? 'apion' : 'apioff', '') : null}
+            {routing ? (
+              <Button key="band-switch" label={switchLabel} hotkey="a" variant="primary" onPress={() => toggleRouting($, cfg)} />
+            ) : (
+              <Button key="band-switch" label={switchLabel} hotkey="a" onPress={() => toggleRouting($, cfg)} />
+            )}
+            {showAuto ? <Text color="inactive">{longAuto ? autoLong : autoShort}</Text> : null}
+          </Box>
+        ) : null}
+        {figs.map(figure)}
+        {!has('routing') ? null : routing ? (
           <Box flexShrink={0} paddingX={1} backgroundColor={fresh ? PINK : BUTTER}>
             <Text color={INK} weight="bold">
               {longChip ? chipLong : chipShort}
@@ -1109,19 +1141,12 @@ export const register: Register = (on, options) => {
           </Box>
         )}
         <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
-          {shown('switch') && Svg && ICONS[routing ? 'apion' : 'apioff'] ? icon(routing ? 'apion' : 'apioff', '') : null}
-          {!shown('switch') ? null : routing ? (
-            <Button key="band-switch" label={switchLabel} hotkey="a" variant="primary" onPress={() => toggleRouting($, cfg)} />
-          ) : (
-            <Button key="band-switch" label={switchLabel} hotkey="a" onPress={() => toggleRouting($, cfg)} />
-          )}
-          {showAuto ? <Text color="inactive">{longAuto ? autoLong : autoShort}</Text> : null}
-          {!shown('key') ? null : needKey ? (
+          {!has('key') ? null : needKey ? (
             <Button key="band-key" label={keyLabel} hotkey="k" variant="primary" onPress={() => openKeyPane($)} />
           ) : (
             <Button key="band-key" label={keyLabel} hotkey="k" dimColor onPress={() => openKeyPane($)} />
           )}
-          {showDash ? (
+          {has('dash') ? (
             <Button key="band-dash" label={longDash ? '📊 대시보드' : '📊'} hotkey="d" onPress={() => openDash($)} />
           ) : null}
         </Box>
@@ -1490,9 +1515,9 @@ export const register: Register = (on, options) => {
 
         <Box flexDirection="column" borderStyle="round" borderColor={PEACH} paddingX={2}>
           {head('dashboard', '🧩', '채팅창 위 띠에 보일 항목')}
-          <Text color="inactive">누르면 켜고 꺼요 · 바로 띠에 반영돼요 · 폭이 좁으면 뒤쪽 항목부터 빠져요</Text>
+          <Text color="inactive">띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요</Text>
           <Box flexDirection="row" gap={1} flexWrap="wrap">
-            {BAND_ITEMS.map(item =>
+            {bandOrder(routing).map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
               bandOff[item.id] ? (
                 <Button key={`band-${item.id}`} label={`○ ${item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
               ) : (
