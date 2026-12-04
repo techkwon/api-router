@@ -1,6 +1,6 @@
 import { expect, mock, test as baseTest } from 'claude-code/testing'
 import type { TestBody, TestOptions } from 'claude-code/testing'
-import { normalizeCommandArg, parseAppleLanguages, pickLang, syncPrompt } from '../hooks/register'
+import { bandWidthOf, normalizeCommandArg, parseAppleLanguages, pickLang, syncPrompt } from '../hooks/register'
 
 // Fake key built at runtime so no source line holds a full key-shaped literal (secret scanners).
 const fakeKey = (tail = '') => 'sk-ant-' + 'test-FAKE-KEY-' + 'x'.repeat(20) + tail
@@ -742,7 +742,7 @@ const workerSetup = ($: never, on: never, replies: object[], deadTimers = false,
       if (r.done) return r.value as { answer: string; stopReason: string; toolUses: unknown[] }
     }
   }
-  const chip = async (width = 140) => {
+  const chip = async (width = 200) => {
     const band = await $$.ui.mount({ plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: width } } as never)
     const texts = JSON.stringify(await band.drawn()).match(/(?:⠋|⠙|⠹|⠸|⠼|⠴|⠦|⠧|⠇|⠏|✅|🛠) api-worker[^"]*/g) ?? []
     await band.unmount()
@@ -1647,4 +1647,113 @@ test('desktop at a narrow width keeps the switch, key and dashboard button', asy
     for (const key of ['band-switch', 'band-key', 'band-dash']) expect(await b.find({ type: 'Button', key })).toBeDefined()
     await b.unmount()
   }
+})
+
+test('on the desktop the switch leads the band and the key then the dashboard end it at every width', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on, { batchSpent: 1.6 })
+  mock.env(on, { HOME: '/home/test' })
+  for (const bodyColumns of [40, 60, 80]) {
+    const band = await $.ui.mount({
+      plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt',
+      props: { hasSurvey: false, bodyColumns },
+    } as never)
+    const keys = (await band.findAll({ type: 'Button' })).map(b => (b as { key?: string }).key)
+    expect(keys[0]).toBe('band-switch')
+    expect(keys.slice(-2)).toEqual(['band-key', 'band-dash'])
+    await band.unmount()
+  }
+})
+
+test('on the desktop at 60 columns the estimated width of the band fits the row', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on, { batchSpent: 1.6 })
+  mock.env(on, { HOME: '/home/test' })
+  const bodyColumns = 60
+  const band = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt',
+    props: { hasSurvey: false, bodyColumns },
+  } as never)
+  // Walk the drawn tree with the same width helper: a Button is its label plus chrome (4) and the
+  // hotkey-badge padding (5); a Text is its string plus 3; a gauge Box counts its width; each gap is 2.
+  type Node = { type?: string; text?: string; label?: string; children?: Node[]; props?: { width?: number; label?: string; children?: unknown } }
+  const sum = (n: Node | string | undefined): number => {
+    if (n === undefined || n === null) return 0
+    if (typeof n === 'string') return bandWidthOf(n) + 3
+    const t = n.type
+    const label = n.label ?? n.props?.label
+    if (t === 'Button') return bandWidthOf(String(label ?? '')) + 4 + 5
+    if (t === 'Text') return bandWidthOf(String(n.text ?? '')) + 3
+    if (t === 'Box' && typeof n.props?.width === 'number' && !(n.children ?? []).length) return n.props.width
+    return (n.children ?? []).reduce((a, c) => a + sum(c), 0)
+  }
+  const total = sum((await band.drawn()) as Node)
+  expect(total).toBeGreaterThan(0)
+  expect(total).toBeLessThanOrEqual(bodyColumns)
+  await band.unmount()
+})
+
+// The key button in the band: shown only while a key is needed (no key, or the check failed).
+const bandKeys = async ($: unknown, surface: 'terminal' | 'desktop', bodyColumns: number) => {
+  const b = await ($ as { ui: { mount: (x: never) => Promise<{ findAll: (q: never) => Promise<unknown[]>; unmount: () => Promise<void> }> } }).ui.mount({
+    plugin: 'api-router', surface, component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns },
+  } as never)
+  const keys = (await b.findAll({ type: 'Button' } as never)).map(x => (x as { key?: string }).key)
+  await b.unmount()
+  return keys
+}
+
+test('with a saved valid key the band has no key button and the dashboard button is last', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on, { batchSpent: 1.6 })
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: fakeKey() }))
+  await startSession($, on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    for (const bodyColumns of [30, 60, 140]) {
+      const keys = await bandKeys($, surface, bodyColumns)
+      expect(keys, `${surface} ${bodyColumns}`).not.toContain('band-key')
+      expect(keys[0]).toBe('band-switch')
+      expect(keys.at(-1)).toBe('band-dash')
+    }
+  }
+})
+
+test('with no key the key button sits right before the dashboard button', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on, { batchSpent: 1.6 })
+  mock.env(on, { HOME: '/home/test' })
+  await startSession($, on)
+  for (const surface of ['terminal', 'desktop'] as const) {
+    for (const bodyColumns of [30, 60, 140]) {
+      const keys = await bandKeys($, surface, bodyColumns)
+      expect(keys.slice(-2), `${surface} ${bodyColumns}`).toEqual(['band-key', 'band-dash'])
+    }
+  }
+})
+
+test('when the key check fails the band shows the key button again', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: fakeKey() }))
+  let ok = true
+  on('http.fetch', () => ({ value: ok ? { status: 200, ok: true, headers: {}, text: '{}' } : { status: 401, ok: false, headers: {}, text: JSON.stringify({ error: { type: 'authentication_error', message: 'bad key' } }) } }))
+  await startSession($, on)
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' },
+    requestId: 'api-router',
+  } as never)
+  await dash.press({ key: 'sec-settings' })
+  await dash.press({ key: 'retry' })
+  expect(await bandKeys($, 'desktop', 80)).not.toContain('band-key')
+  ok = false
+  await dash.press({ key: 'retry' })
+  for (const surface of ['terminal', 'desktop'] as const) {
+    expect((await bandKeys($, surface, 80)).slice(-2)).toEqual(['band-key', 'band-dash'])
+  }
+  // The key card stays on the dashboard so the key can be fixed there.
+  expect(await dash.find({ type: 'Button', key: 'retry' })).toBeDefined()
+  await dash.unmount()
 })

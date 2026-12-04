@@ -78,7 +78,11 @@ const bandFigures = (routing: boolean): BandItem[] =>
   routing
     ? ['promo', 'credit', 'weekly', 'fivehour', 'fable', 'status']
     : ['fivehour', 'weekly', 'fable', 'status', 'credit', 'promo']
-// The whole row as it reads left to right: the switch, the figures, the routing chip, the buttons.
+// The whole row as it reads left to right: the switch at the far left, the api-worker chip, the
+// figures, the routing chip, then the key button and the dashboard button at the far right. The
+// key button is drawn only while a key is needed (none saved, or the check failed); the controls
+// that are shown are always reserved in the width budget, so a narrow row drops figures and chips
+// from the middle and never clips them.
 const bandOrder = (routing: boolean): BandItem[] => ['switch', ...bandFigures(routing), 'routing', 'key', 'dash']
 const promoBase = atom({ plugin: 'api-router', key: 'promoBase' } as const, { amount: 0, at: 0, batchAt: 0 } as PromoBase)
 const mainRoute = atom({ plugin: 'api-router', key: 'mainRoute' } as const, 'auto' as 'auto' | 'on' | 'off')
@@ -205,6 +209,26 @@ const cellWidth = (s: string) => {
   }
   return n
 }
+
+// The desktop and mobile surfaces draw with proportional fonts and button chrome, so the terminal
+// estimate runs short there: an emoji counts 2.5 columns, a Hangul syllable 2, anything else wide 2.
+// The result is rounded up.
+const wideWidth = (s: string) => {
+  let n = 0
+  for (const ch of s) {
+    const cp = ch.codePointAt(0) ?? 0
+    if (cp === 0xfe0f || cp === 0x200d) continue
+    if (cp >= 0x1f000 || (cp >= 0x2300 && cp <= 0x23ff) || (cp >= 0x2600 && cp <= 0x27bf) || (cp >= 0x2b00 && cp <= 0x2bff)) n += 2.5
+    else if (cp > 0x2e7f || (cp >= 0x1100 && cp <= 0x11ff) || (cp >= 0x3130 && cp <= 0x318f)) n += 2
+    else n += 1
+  }
+  return Math.ceil(n)
+}
+// Fixed chrome per band item on the desktop: padding of a plain chip, a button with its hotkey badge.
+const BAND_PAD_CHIP = 3
+const BAND_PAD_BUTTON = 5
+// The share of the row kept free on the desktop, as a safety margin.
+const BAND_MARGIN = 0.1
 
 const resetMs = (resetsAt: string | undefined): number => {
   if (!resetsAt) return Number.NaN
@@ -1058,6 +1082,7 @@ const langSource = (i: LangInputs): { lang: Lang; source: LangSource } => {
   if (i.timeZone === 'Asia/Seoul') return { lang: 'ko', source: 'timezone' }
   return { lang: 'en', source: 'default' }
 }
+export const bandWidthOf = wideWidth
 export const pickLang = (i: LangInputs): Lang => langSource(i).lang
 /** The first language in `defaults read -g AppleLanguages` output: `(\n    "ko-KR",\n    "en-KR"\n)`. */
 export const parseAppleLanguages = (out: string): string => {
@@ -2151,7 +2176,8 @@ export const register: Register = (on, options) => {
         ? tr(lang, '🚀 방금 API로 전환!', '🚀 Just switched to API!')
         : tr(lang, '✨ API로 보내는 중', '✨ Sending to API')
       : tr(lang, '🌱 구독으로 작업 중', '🌱 Working on the plan')
-    const keyLabel = needKey ? tr(lang, '🔑 키 넣기', '🔑 Add key') : '🔑 ✓'
+    // The key button exists only while a key is needed (none saved, or the check failed); with a saved key it is hidden.
+    const keyLabel = tr(lang, '🔑 키 넣기', '🔑 Add key')
     const m = await read($, mode)
     const credit = await creditLeft($, cfg)
     const creditText = `💳 ~${usd(credit.left)}`
@@ -2169,7 +2195,7 @@ export const register: Register = (on, options) => {
       )
 
     // Convenience first: the API switch always opens the row and the key and dashboard
-    // buttons always close it, so the controls never move. Between them the figures follow
+    // buttons always close it (dashboard last, at the far right), so the controls never move. Between them the figures follow
     // the mode: API ON leads with the API money left, OFF with the Claude plan's usage.
     // Cells go to items in order of worth; what does not fit is left out.
     // Emoji are counted wide, with slack for a font that draws one wider.
@@ -2181,40 +2207,50 @@ export const register: Register = (on, options) => {
     const fable = wins[2]!
     const miniText = (x: Win) => `${x.icon}${x.short} ${x.reading ? `${Math.round(x.reading.percentUsed)}%` : '–'}`
     const figs = bandFigures(routing)
+    // Desktop and mobile: wider character estimate, fixed chrome per item, 10% of the row held back.
+    const wide = e.surface !== 'terminal'
+    const cw = wide ? wideWidth : cellWidth
+    const padChip = wide ? BAND_PAD_CHIP : 0
+    const padBtn = wide ? BAND_PAD_BUTTON : 0
+    const room = wide ? Math.floor(cols * (1 - BAND_MARGIN)) : cols
     let used = 2
     const take = (cost: number) => {
-      if (used + cost > cols) return false
+      if (used + cost > room) return false
       used += cost
       return true
     }
     const cost: Record<BandItem, number> = {
-      switch: cellWidth(switchLabel) + 6,
-      key: cellWidth(keyLabel) + (needKey ? 6 : 4),
-      dash: 7,
-      promo: cfg.promoBudget > 0 ? 3 + cellWidth(promoText) + 2 : Infinity,
-      credit: cellWidth(creditText) + 2,
-      weekly: cellWidth(LEVEL_EMOJI[level]) + 1 + cellWidth(pctText) + 2,
-      fivehour: cellWidth(miniText(fiveH)) + 2,
+      switch: cw(switchLabel) + 6 + padBtn,
+      key: cw(keyLabel) + 6 + padBtn,
+      dash: 7 + padBtn,
+      promo: cfg.promoBudget > 0 ? 3 + cw(promoText) + 2 + padChip : Infinity,
+      credit: cw(creditText) + 2 + padChip,
+      weekly: cw(LEVEL_EMOJI[level]) + 1 + cw(pctText) + 2 + padChip,
+      fivehour: cw(miniText(fiveH)) + 2 + padChip,
       // Claude Code hands mods only the 5-hour and weekly windows; Fable shows once a reading of it arrives.
-      fable: fable.reading !== null ? cellWidth(miniText(fable)) + 2 : Infinity,
-      status: cellWidth(face) + 6,
-      routing: cellWidth(chipShort) + 4,
+      fable: fable.reading !== null ? cw(miniText(fable)) + 2 + padChip : Infinity,
+      status: cw(face) + 6 + padChip,
+      routing: cw(chipShort) + 4 + padChip,
     }
     // Worth after the controls: the mode's first three figures, the rest of the figures,
     // then the routing chip.
     const worth: BandItem[] = [...figs.slice(0, 3), ...figs.slice(3), 'routing']
     // The switch and the key button stay whenever they are switched on, and the dashboard button
     // always stays, however narrow the row: the worker chip and the figures take what is left.
+    // They are reserved here with the conservative desktop estimate; on screen they sit at the
+    // far left (switch) and the far right (key, then dashboard).
     const on_ = new Set<BandItem>()
     for (const id of ['switch', 'dash', 'key'] as const) {
       if (!shown(id)) continue
+      // The key slot is reserved only while the key button is shown (no key, or a failed check).
+      if (id === 'key' && !needKey) continue
       used += cost[id]
       on_.add(id)
     }
     // The api-worker chip comes next, ahead of every figure but behind the controls: its short
     // form is always drawn while a worker runs, and it widens (mid, then long) as the row has room.
     const work = workerTexts(await read($, workers), now, await read($, workerTick), lang)
-    const chipCost = (s: string) => cellWidth(s) + 4
+    const chipCost = (s: string) => cw(s) + 4 + padChip
     let workText = ''
     if (work) {
       workText = work.short
@@ -2228,10 +2264,10 @@ export const register: Register = (on, options) => {
     for (const id of worth) if (!on_.has(id) && shown(id) && take(cost[id])) on_.add(id)
     const has = (id: BandItem) => on_.has(id)
     // Extras widen what is already there, in the same spirit: the mode's own figures first.
-    const showAuto = m === 'auto' && has('switch') && take(cellWidth(autoShort) + 2)
+    const showAuto = m === 'auto' && has('switch') && take(cw(autoShort) + 2)
     const promoExtras = () => {
       showPromoGauge = has('promo') && take(9)
-      showDays = has('promo') && take(cellWidth(dText) + 3)
+      showDays = has('promo') && take(cw(dText) + 3)
     }
     const planExtras = () => {
       showWeekGauge = has('weekly') && take(11)
@@ -2248,10 +2284,10 @@ export const register: Register = (on, options) => {
       planExtras()
       promoExtras()
     }
-    const longAuto = showAuto && take(cellWidth(autoLong) - cellWidth(autoShort))
-    const showReset = has('weekly') && resetText !== '' && take(cellWidth(resetText) + 3)
-    const longChip = has('routing') && take(cellWidth(chipLong) - cellWidth(chipShort))
-    const longDash = has('dash') && take(cellWidth(tr(lang, ' 대시보드', ' Dashboard')))
+    const longAuto = showAuto && take(cw(autoLong) - cw(autoShort))
+    const showReset = has('weekly') && resetText !== '' && take(cw(resetText) + 3)
+    const longChip = has('routing') && take(cw(chipLong) - cw(chipShort))
+    const longDash = has('dash') && take(cw(tr(lang, ' 대시보드', ' Dashboard')))
     const weekWidth = showWeekGauge && take(6) ? 16 : 10
 
     const mini = (x: Win) => (
@@ -2344,16 +2380,12 @@ export const register: Register = (on, options) => {
             <Text color="inactive">{longChip ? chipLong : chipShort}</Text>
           </Box>
         )}
-        <Box flexDirection="row" gap={1} alignItems="center" flexShrink={0}>
-          {!has('key') ? null : needKey ? (
-            <Button key="band-key" label={keyLabel} hotkey="k" variant="primary" onPress={() => openKeyPane($)} />
-          ) : (
-            <Button key="band-key" label={keyLabel} hotkey="k" dimColor onPress={() => openKeyPane($)} />
-          )}
-          {has('dash') ? (
-            <Button key="band-dash" label={longDash ? tr(lang, '📊 대시보드', '📊 Dashboard') : '📊'} hotkey="d" onPress={() => openDash($)} />
-          ) : null}
-        </Box>
+        {has('key') && needKey ? (
+          <Button key="band-key" label={keyLabel} hotkey="k" variant="primary" onPress={() => openKeyPane($)} />
+        ) : null}
+        {has('dash') ? (
+          <Button key="band-dash" label={longDash ? tr(lang, '📊 대시보드', '📊 Dashboard') : '📊'} hotkey="d" onPress={() => openDash($)} />
+        ) : null}
       </Box>
     )
   })
@@ -2834,7 +2866,7 @@ export const register: Register = (on, options) => {
 
         <Box flexDirection="column" borderStyle="round" borderColor={PEACH} paddingX={2}>
           {head('dashboard', '🧩', t('채팅창 위 띠에 보일 항목', 'Items shown in the band above the chat'))}
-          <Text color="inactive">{t('띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요', 'This is the band order · press to turn an item on or off · money leads when API is ON, usage when OFF · when narrow, the least important drop first')}</Text>
+          <Text color="inactive">{t('띠에 보이는 순서예요 · 왼쪽 끝은 API 스위치, 오른쪽 끝은 대시보드 버튼이 늘 있어요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 가운데 덜 중요한 것부터 빠져요', 'This is the band order · the API switch is always at the far left, the dashboard button always at the far right · press to turn an item on or off · money leads when API is ON, usage when OFF · when narrow, the least important in the middle drop first')}</Text>
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {bandOrder(routing).filter(id => id !== 'dash').map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
               bandOff[item.id] ? (
@@ -2844,7 +2876,7 @@ export const register: Register = (on, options) => {
               ),
             )}
           </Box>
-          <Text color="inactive">{t('📊 대시보드 버튼은 항상 켜져 있어요 (끌 수 없어요)', '📊 The dashboard button is always on (it cannot be turned off)')}</Text>
+          <Text color="inactive">{t('📊 대시보드 버튼은 항상 켜져 있어요 (끌 수 없어요) · 🔑 키 버튼은 키가 있으면 자동으로 숨겨져요', '📊 The dashboard button is always on (it cannot be turned off) · 🔑 The key button is hidden automatically while a key is saved')}</Text>
         </Box>
 
         {needKey ? null : (
