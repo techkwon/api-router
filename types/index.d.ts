@@ -21,6 +21,9 @@ export type PromoBase = { amount: number; at: number; batchAt: number; askAt?: n
 /** One running api-worker agent: its task, the steps answered from the API so far and what they cost. doneAt is an absolute time (ms); lastAt is its last sign of life; lastAction is the tool its latest step asked for. */
 export type WorkerRun = { description: string; steps: number; cost: number; startedAt: number; doneAt?: number; lastAt?: number; lastAction?: string }
 
+/** How the sign-in usage endpoint last answered: last success time, last failure time (ms, 0 = never) and its reason (HTTP status or error message). viaWeekly / viaFive: the weekly / 5-hour reading came from the endpoint, not the session (a session reading replaces it). */
+export type PlanUsageState = { okAt: number; failAt: number; failMsg: string; viaWeekly?: boolean; viaFive?: boolean }
+
 declare module 'claude-code' {
   interface PluginState {
     'api-router': {
@@ -54,12 +57,18 @@ declare module 'claude-code' {
       mainRoute: 'auto' | 'on' | 'off'
       /** Override of the delegate option (ask, auto, off); null uses the option. */
       delegate: 'ask' | 'auto' | 'off' | null
+      /** The language every render reads: ko or en. Resolved once at session.start and when `/api-router lang` changes it (command value, else the uiLanguage option, else the OS locale). */
+      lang: 'ko' | 'en'
+      /** What `/api-router lang` stored: auto (follow the option, then the OS locale), ko or en. */
+      langChoice: 'auto' | 'ko' | 'en'
       /** Override of the routeLevel option (1 light, 2 normal, 3 maximum); null uses the option. */
       routeLevel: 1 | 2 | 3 | null
       /** The api-worker agents running now, by agentId (the band's chip and the status line read it). */
       workers: Record<string, WorkerRun>
       /** Counts the chip spinner's turns while a worker runs; only the tick loop writes it. */
       workerTick: number
+      /** The usage endpoint's last success and failure; only the event code that pulls it writes it. */
+      planUsage: PlanUsageState
     }
   }
 }

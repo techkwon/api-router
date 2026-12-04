@@ -41,6 +41,21 @@ claude plugin install api-router --marketplace techkwon/api-router
 | `/api-router level 1` / `2` / `3` | API ON일 때 보낼 양: 큰 글 작업만 / 글 작업+여러 단계 파일 작업(기본) / 오퍼레이터 방식: 코드 작성까지 전부 api-worker로 (대시보드 z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | API ON일 때 파일·명령 작업을 api-worker에 넘기는 방식: 먼저 묻기 / 묻지 않고 넘기기 / 안 넘기기 (대시보드 q·w·e) |
 | `/api-router main on` / `off` / `auto` | 이 세션의 메인 대화를 API 키로 보내기 / 구독만 쓰기 / 자동(한도 100%가 되면 API, 초기화되면 구독) |
+| `/api-router lang auto` / `ko` / `en` | 표시 언어: 자동 / 한국어 / English (명령 결과, 대시보드, 상태 띠, 키 입력 칸에 모두 적용) |
+| `/api-router help` | 명령 목록 보기 |
+
+### 표시 언어
+
+화면과 명령 결과의 언어는 아래 순서로 정해지며, 앞에 있는 것이 이깁니다.
+
+1. `/api-router lang ko` 또는 `en`으로 정한 값 (저장되어 다음 세션에도 유지, `auto`로 되돌림)
+2. 플러그인 옵션 `uiLanguage`
+3. Claude Code의 언어 설정
+4. 시스템 로케일
+5. 시간대가 `Asia/Seoul`이면 한국어
+6. 그 밖에는 English
+
+모델에게 가는 지시문은 언제나 영어이고, 모델은 사용자의 언어로 답합니다.
 
 ### 구독 한도를 다 썼을 때 자동 전환
 

@@ -43,6 +43,21 @@ In the desktop app, click **+** next to the prompt → Plugins → Add marketpla
 | `/api-router level 1` / `2` / `3` | How much to send when API is ON: large writing tasks only / writing tasks + multi-step file tasks (default) / operator mode: all execution, code included, to api-worker (dashboard z·c·v) |
 | `/api-router delegate ask` / `auto` / `off` | How file and command tasks are handed to api-worker when API is ON: ask first / hand off without asking / don't hand off (dashboard q·w·e) |
 | `/api-router main on` / `off` / `auto` | Send this session's main conversation through your API key / use the subscription only / auto (API when the limit reaches 100%, back to the subscription after it resets) |
+| `/api-router lang auto` / `ko` / `en` | Display language: automatic / Korean / English (applies to command output, the dashboard, the status band and the key input) |
+| `/api-router help` | List the commands |
+
+### Display language
+
+The language of the screens and command output is chosen in this order, and the first match wins:
+
+1. The value set with `/api-router lang ko` or `en` (stored and kept for later sessions; `auto` clears it)
+2. The `uiLanguage` plugin option
+3. Claude Code's language setting
+4. The system locale
+5. Korean if the time zone is `Asia/Seoul`
+6. English otherwise
+
+The instructions sent to the model are always in English, and the model replies in the user's language.
 
 ### Automatic switching when your subscription limit is used up
 

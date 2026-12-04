@@ -1,6 +1,6 @@
 {
   "name": "api-router",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Shows Claude subscription usage (5-hour, weekly, per-model), and routes heavy text work to the Claude API (Message Batches) with your own API key, with API credit and promo credit estimates.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -62,6 +62,12 @@
       "title": "Hand tool work to api-worker",
       "description": "While API routing is ON: ask (ask once per task first), auto (hand over without asking), off (never). The dashboard or /api-router delegate overrides it.",
       "default": "ask"
+    },
+    "uiLanguage": {
+      "type": "string",
+      "title": "Display language",
+      "description": "auto (Korean when the system language is Korean, otherwise English), ko or en. /api-router lang overrides it.",
+      "default": "auto"
     },
     "routeLevel": {
       "type": "number",

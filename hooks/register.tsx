@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, TurnStepResult, TurnUsage } from 'claude-code'
 
-import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, RouteMode, Weekly, WorkerRun } from '../types'
+import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, PlanUsageState, RouteMode, Weekly, WorkerRun } from '../types'
 import { ICONS, type IconName, gifSvg } from './icons'
 
 const weekly = atom({ plugin: 'api-router', key: 'weekly' } as const, null as Weekly)
@@ -25,6 +25,11 @@ const routedAt = atom({ plugin: 'api-router', key: 'routedAt' } as const, 0)
 const balance = atom({ plugin: 'api-router', key: 'balance' } as const, { amount: 0, at: 0, spentAt: 0 } as Balance)
 const limits = atom({ plugin: 'api-router', key: 'limits' } as const, {} as Record<string, { percentUsed: number; resetsAt?: string }>)
 const bandHidden = atom({ plugin: 'api-router', key: 'bandHidden' } as const, {} as Partial<Record<BandItem, boolean>>)
+type Lang = 'ko' | 'en'
+// The language renders read. Only session.start and `/api-router lang` write it (see resolveLang).
+const langAtom = atom({ plugin: 'api-router', key: 'lang' } as const, 'ko' as Lang)
+const langChoiceAtom = atom({ plugin: 'api-router', key: 'langChoice' } as const, 'auto' as 'auto' | 'ko' | 'en')
+const tr = (lang: Lang, ko: string, en: string) => (lang === 'en' ? en : ko)
 const BAND_ITEMS: { id: BandItem; label: string; icon: IconName }[] = [
   { id: 'status', label: '상태', icon: 'weekly' },
   { id: 'weekly', label: '주간 사용량', icon: 'weekly' },
@@ -37,6 +42,34 @@ const BAND_ITEMS: { id: BandItem; label: string; icon: IconName }[] = [
   { id: 'key', label: '키 버튼', icon: 'key' },
   { id: 'dash', label: '대시보드 버튼', icon: 'dashboard' },
 ]
+const BAND_LABEL_EN: Record<BandItem, string> = {
+  status: 'Status',
+  weekly: 'Weekly usage',
+  fivehour: '5 hours',
+  fable: 'Fable',
+  credit: 'Credit left',
+  promo: 'Promo',
+  routing: 'Routing status',
+  switch: 'API ON/OFF',
+  key: 'Key button',
+  dash: 'Dashboard button',
+}
+// The key card shows the stored key-check message; this reads it in English (a message with a detail keeps its tail).
+const KEY_MESSAGES_EN: [string, string][] = [
+  ['sk-ant- 로 시작하는 키가 아니에요', 'That is not a key starting with sk-ant-'],
+  ['확인에 실패해서 저장하지 않았어요: ', 'Check failed, so it was not saved: '],
+  ['확인 실패: ', 'Check failed: '],
+  ['연결 확인 중…', 'Checking the connection…'],
+  ['API 연결 확인 완료', 'API connection verified'],
+  ['키 파일 있음', 'Key file found'],
+  ['키가 아직 없어요', 'No key yet'],
+  ['키를 지웠어요', 'Key removed'],
+]
+const keyMessage = (lang: Lang, message: string) => {
+  if (lang !== 'en') return message
+  const hit = KEY_MESSAGES_EN.find(([ko]) => message.startsWith(ko))
+  return hit ? hit[1] + message.slice(hit[0].length) : message
+}
 // The band's figures in the mode's order: API ON leads with the API money left,
 // OFF with the Claude plan's usage (5-hour, weekly, Fable, as the dashboard lists them).
 const bandFigures = (routing: boolean): BandItem[] =>
@@ -132,16 +165,17 @@ const FACE: Record<Mood, string> = {
   over: '초과',
   party: '전환',
 }
+const FACE_EN: Record<Mood, string> = { none: 'Idle', calm: 'Easy', near: 'Careful', over: 'Over', party: 'Switched' }
 // The three windows shown: 5-hour, weekly, and Fable's own (any kind naming fable).
-type Win = { id: string; icon: string; short: string; label: string; reading: { percentUsed: number; resetsAt?: string } | null }
+type Win = { id: string; icon: string; short: string; label: string; labelEn: string; reading: { percentUsed: number; resetsAt?: string } | null }
 const windowsOf = (all: Record<string, { percentUsed: number; resetsAt?: string }>): Win[] => {
   const fableKind = Object.keys(all).find(k => /fable/i.test(k))
   const others = Object.keys(all).filter(k => k !== 'five_hour' && k !== 'seven_day' && k !== fableKind && k !== 'spend_limit')
   return [
-    { id: 'five_hour', icon: '⏱', short: '5h', label: '5시간', reading: all.five_hour ?? null },
-    { id: 'seven_day', icon: '📅', short: '주간', label: '주간 (전체)', reading: all.seven_day ?? null },
-    { id: fableKind ?? 'fable', icon: '🪶', short: 'Fable', label: 'Fable 주간', reading: fableKind ? all[fableKind]! : null },
-    ...others.map(k => ({ id: k, icon: '📎', short: k, label: k, reading: all[k]! })),
+    { id: 'five_hour', icon: '⏱', short: '5h', label: '5시간', labelEn: '5 hours', reading: all.five_hour ?? null },
+    { id: 'seven_day', icon: '📅', short: '주간', label: '주간 (전체)', labelEn: 'Weekly (all)', reading: all.seven_day ?? null },
+    { id: fableKind ?? 'fable', icon: '🪶', short: 'Fable', label: 'Fable 주간', labelEn: 'Fable weekly', reading: fableKind ? all[fableKind]! : null },
+    ...others.map(k => ({ id: k, icon: '📎', short: k, label: k, labelEn: k, reading: all[k]! })),
   ]
 }
 const winFill = (pct: number) => (pct >= 90 ? PEACH : pct >= 70 ? BUTTER : MINT)
@@ -179,14 +213,14 @@ const resetMs = (resetsAt: string | undefined): number => {
   return Date.parse(resetsAt)
 }
 
-const countdown = (resetsAt: string | undefined, now: number): string => {
+const countdown = (resetsAt: string | undefined, now: number, lang: Lang = 'ko'): string => {
   const ms = resetMs(resetsAt) - now
   if (!Number.isFinite(ms) || ms <= 0) return ''
   const min = Math.ceil(ms / 60_000)
-  if (min < 60) return `${min}분 후`
+  if (min < 60) return tr(lang, `${min}분 후`, `in ${min}m`)
   const hours = Math.round(min / 60)
-  if (hours < 48) return `${hours}시간 후`
-  return `${Math.round(hours / 24)}일 후`
+  if (hours < 48) return tr(lang, `${hours}시간 후`, `in ${hours}h`)
+  return tr(lang, `${Math.round(hours / 24)}일 후`, `in ${Math.round(hours / 24)}d`)
 }
 
 const kst = (ms: number) => new Date(ms + 9 * 3_600_000)
@@ -198,7 +232,10 @@ const resetClock = (resetsAt: string | undefined): string => {
   return `${iso.slice(5, 7)}/${iso.slice(8, 10)} ${iso.slice(11, 16)}`
 }
 
-const dayLabel = (day: string) => `${day.slice(5, 7)}/${day.slice(8, 10)} ${'일월화수목금토'[new Date(`${day}T00:00:00Z`).getUTCDay()]}`
+const dayLabel = (day: string, lang: Lang = 'ko') => {
+  const wd = new Date(`${day}T00:00:00Z`).getUTCDay()
+  return `${day.slice(5, 7)}/${day.slice(8, 10)} ${lang === 'en' ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][wd] : '일월화수목금토'[wd]}`
+}
 
 const checkDraft = (raw: string): KeyCheck => {
   const v = raw.trim()
@@ -247,6 +284,7 @@ type Cfg = {
   promoGranted: string
   delegate: Delegate
   level: Level3
+  uiLanguage: 'auto' | 'ko' | 'en'
 }
 type Level3 = 1 | 2 | 3
 type Delegate = 'ask' | 'auto' | 'off'
@@ -322,10 +360,15 @@ async function bumpThreshold($: EngineInterface, cfg: Cfg, delta: number) {
   await $.store.set('thresholdOverride', value)
 }
 
+// An empty or unreadable promoExpires means the promo has no expiry: daysLeft is Infinity then (never -1).
+const hasExpiry = (cfg: Cfg) => Number.isFinite(Date.parse(cfg.promoExpires))
 const daysLeft = (cfg: Cfg, now: number) => {
+  if (!hasExpiry(cfg)) return Infinity
   const ms = Date.parse(cfg.promoExpires) - now
-  return !Number.isFinite(ms) || ms <= 0 ? -1 : Math.ceil(ms / 86_400_000)
+  return ms <= 0 ? -1 : Math.ceil(ms / 86_400_000)
 }
+const dayText = (cfg: Cfg, d: number, lang: Lang = 'ko') =>
+  !hasExpiry(cfg) ? tr(lang, '만료일 미설정', 'no expiry set') : d >= 0 ? `D-${d}` : tr(lang, '만료', 'expired')
 
 async function addSpent($: EngineInterface, cfg: Cfg, which: 'batch' | 'ask', amount: number) {
   // Fix the promo baseline before this spend lands, so it counts against it (a hot reload skips session.start).
@@ -362,7 +405,10 @@ async function pullPlanUsage($: EngineInterface, force = false) {
       auth: auth.handle,
       timeoutMs: 15_000,
     })
-    if (!res.ok) return
+    if (!res.ok) {
+      await notePlanUsage($, { failAt: now, failMsg: `HTTP ${res.status}` })
+      return
+    }
     const body = JSON.parse(res.text) as {
       limits?: { kind?: string; percent?: number; percent_precise?: number; resets_at?: string; scope?: { model?: { display_name?: string | null } | null } | null }[]
     }
@@ -374,10 +420,37 @@ async function pullPlanUsage($: EngineInterface, force = false) {
       if (l.kind !== 'weekly_scoped' || !name || typeof value !== 'number') continue
       all[`weekly_${name.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`] = { percentUsed: Math.round(value), resetsAt: l.resets_at }
     }
+    // Overall weekly ('weekly_all') and the 5-hour window ('session') fill in only where the session's own
+    // rateLimits gave nothing yet; a session reading is never overwritten.
+    // viaWeekly / viaFive mark a reading that came from here, so the next pull may refresh it.
+    const prev = await read($, planUsage)
+    const own = await read($, weekly)
+    let viaWeekly = own !== null && prev.viaWeekly === true
+    let viaFive = all.five_hour !== undefined && prev.viaFive === true
+    for (const l of body.limits ?? []) {
+      const value = l.percent_precise ?? l.percent
+      if (typeof value !== 'number') continue
+      const reading = { percentUsed: Math.round(value), resetsAt: l.resets_at }
+      if (l.kind === 'weekly_all' && (own === null || viaWeekly)) {
+        await update($, weekly, () => reading)
+        all.seven_day = reading
+        viaWeekly = true
+      } else if (l.kind === 'session' && (all.five_hour === undefined || viaFive)) {
+        all.five_hour = reading
+        viaFive = true
+      }
+    }
     await update($, limits, () => all)
-  } catch {
-    // An undocumented endpoint: when it moves, the Fable row falls back to "–".
+    await notePlanUsage($, { okAt: now, viaWeekly, viaFive })
+  } catch (err) {
+    // An undocumented endpoint: when it moves, the Fable row falls back to "–". The status command says why.
+    await notePlanUsage($, { failAt: now, failMsg: err instanceof Error ? err.message : String(err) })
   }
+}
+async function notePlanUsage($: EngineInterface, part: Partial<PlanUsageState>) {
+  try {
+    await update($, planUsage, s => ({ ...s, ...part }))
+  } catch {}
 }
 
 // The API calls behind both the model's tools and the /api-router commands. Each returns
@@ -474,7 +547,12 @@ const WORKER_MODEL = 'claude-sonnet-5-5'
 const WORKER_PROMPT =
   'You are api-worker, a Claude Code subagent on the user\'s Mac. Do the task you are given with the tools ' +
   'Read, Write, Edit and Bash, then end with a short report of what you did and found. Use absolute paths. ' +
-  'Answer in the language of the task.'
+  'Answer in the language of the task. ' +
+  'For large files, change them with several small Edit calls; never rewrite a whole large file with Write.'
+// Added to the system prompt when a reply was cut off at max_tokens and the step is sent again.
+const CUT_NOTE =
+  'Your previous reply was cut off at the output limit. Make smaller changes: use Edit with short old/new strings, never rewrite a large file in one Write.'
+const RETRY_MAX_TOKENS = 64000
 const WORKER_TOOLS = [
   {
     name: 'Read',
@@ -551,6 +629,11 @@ function workerMessages(msgs: readonly { role: string; content: readonly unknown
     if (prev && prev.role === m.role) prev.content.push(...content)
     else out.push({ role: m.role, content })
   }
+  // The API refuses a conversation that ends on an assistant message (no prefill). An assistant
+  // message with a tool_use is always followed by tool_result user messages, so only trailing
+  // ones without a tool_use can be here: drop them.
+  while (out.length && out[out.length - 1]!.role === 'assistant' && !out[out.length - 1]!.content.some(b => b.type === 'tool_use')) out.pop()
+  if (!out.length ? msgs.length > 0 : out[out.length - 1]!.role !== 'user') out.push({ role: 'user', content: [{ type: 'text', text: 'Continue.' }] })
   const last = out[out.length - 1]
   if (last) {
     const i = last.content.length - 1
@@ -565,6 +648,26 @@ const workerIds = new Set<string>()
 const workers = atom({ plugin: 'api-router', key: 'workers' } as const, {} as Record<string, WorkerRun>)
 // A counter the tick loop bumps while a worker runs, so the chip's spinner turns. Renders only read it.
 const workerTick = atom({ plugin: 'api-router', key: 'workerTick' } as const, 0)
+// How the sign-in usage endpoint last answered; only pullPlanUsage (an event path) writes it.
+const planUsage = atom({ plugin: 'api-router', key: 'planUsage' } as const, { okAt: 0, failAt: 0, failMsg: '' } as PlanUsageState)
+const agoText = (ms: number, lang: Lang = 'ko') => {
+  const m = Math.floor(Math.max(0, ms) / 60_000)
+  return m < 1
+    ? tr(lang, '방금', 'just now')
+    : m < 60
+      ? tr(lang, `${m}분 전`, `${m}m ago`)
+      : m < 1440
+        ? tr(lang, `${Math.floor(m / 60)}시간 전`, `${Math.floor(m / 60)}h ago`)
+        : tr(lang, `${Math.floor(m / 1440)}일 전`, `${Math.floor(m / 1440)}d ago`)
+}
+// The status line for the usage endpoint: fine while the last try worked, else the failure and the last success.
+const planUsageLine = (s: PlanUsageState, now: number, lang: Lang = 'ko') => {
+  const lastOk = s.okAt > 0 ? agoText(now - s.okAt, lang) : tr(lang, '없음', 'none')
+  if (s.failAt > s.okAt) return tr(lang, `사용량 주소: 실패 ${s.failMsg} (마지막 성공: ${lastOk})`, `usage endpoint: failed ${s.failMsg} (last success: ${lastOk})`)
+  return s.okAt > 0
+    ? tr(lang, `사용량 주소: 정상 (${lastOk})`, `usage endpoint: OK (${lastOk})`)
+    : tr(lang, '사용량 주소: 아직 호출 전', 'usage endpoint: not called yet')
+}
 const clip = (s: string, n: number) => {
   const chars = [...s.replace(/\s+/g, ' ').trim()]
   return chars.length > n ? `${chars.slice(0, n - 1).join('')}…` : chars.join('')
@@ -575,40 +678,41 @@ const WORKER_STALE_MS = 5 * 60_000
 const SPIN_MS = 800
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 const isShown = (r: WorkerRun, now: number) => r.doneAt === undefined || now - r.doneAt < WORKER_LINGER_MS
-const elapsedText = (ms: number) => {
+const elapsedText = (ms: number, lang: Lang = 'ko') => {
   const s = Math.max(0, Math.floor(ms / 1000))
-  return s < 60 ? `${s}초` : `${Math.floor(s / 60)}분 ${s % 60}초`
+  return s < 60 ? `${s}${tr(lang, '초', 's')}` : tr(lang, `${Math.floor(s / 60)}분 ${s % 60}초`, `${Math.floor(s / 60)}m ${s % 60}s`)
 }
 // The chip's words at three lengths: full, without the description, and the bare step count.
 // Running runs lead, with a turning spinner and the time so far; once none runs, finished ones
 // stay as a ✅ chip until WORKER_LINGER_MS after doneAt. `now` is the clock a render read; this
 // only reads it, so an old entry hides itself even if no hook ever removed it.
-const workerTexts = (rec: Record<string, WorkerRun>, now: number, tick = 0) => {
+const workerTexts = (rec: Record<string, WorkerRun>, now: number, tick = 0, lang: Lang = 'ko') => {
   const all = Object.values(rec).filter(r => isShown(r, now))
   if (!all.length) return null
   const running = all.filter(r => r.doneAt === undefined)
   const done = running.length === 0
   const runs = done ? all : running
   const steps = runs.reduce((a, r) => a + r.steps, 0)
-  const tail = `${steps}단계 · ~${usd(runs.reduce((a, r) => a + r.cost, 0))}`
-  const count = runs.length > 1 ? `${runs.length}개 ` : ''
+  const tail = `${steps}${tr(lang, '단계', ' steps')} · ~${usd(runs.reduce((a, r) => a + r.cost, 0))}`
+  const count = runs.length > 1 ? tr(lang, `${runs.length}개 `, `${runs.length} `) : ''
+  const working = tr(lang, `${count}작업 중`, count ? `${count}running` : 'working')
   const frame = SPIN[Math.abs(tick) % SPIN.length]!
   const only = runs.length === 1 ? runs[0]! : undefined
   const action = only?.lastAction ? clip(only.lastAction, 28) : ''
   const detail = action || (only ? clip(only.description, 20) : '')
   if (done) {
-    const head = '✅ api-worker 끝'
+    const head = `✅ api-worker ${tr(lang, '끝', 'done')}`
     const mid = `${head} · ${tail}`
     const long = detail ? `${head} · ${clip(only!.description, 20)} · ${tail}` : mid
     return { long, mid, short: head, status: mid, steps, tail, done }
   }
   const since = Math.min(...runs.map(r => r.startedAt))
-  const head = `${frame} api-worker ${count}작업 중`
-  const mid = `${head} · ${elapsedText(now - since)} · ${tail}`
-  const long = detail ? `${head} · ${elapsedText(now - since)} · ${detail} · ${tail}` : mid
+  const head = `${frame} api-worker ${working}`
+  const mid = `${head} · ${elapsedText(now - since, lang)} · ${tail}`
+  const long = detail ? `${head} · ${elapsedText(now - since, lang)} · ${detail} · ${tail}` : mid
   // The status line is written on events only, so it carries no spinner and no clock.
-  const status = `🛠 api-worker ${count}작업 중${action ? ` · ${action}` : ''} · ${tail}`
-  return { long, mid, short: `${frame} api-worker ${steps}단계`, status, steps, tail, done }
+  const status = `🛠 api-worker ${working}${action ? ` · ${action}` : ''} · ${tail}`
+  return { long, mid, short: `${frame} api-worker ${steps}${tr(lang, '단계', ' steps')}`, status, steps, tail, done }
 }
 // Drops what has outlived its chip: finished past the linger (all of them, after a reload),
 // and running ones with no sign of life. Returns the same object when nothing goes.
@@ -626,7 +730,7 @@ async function setWorkers(
   const now = await $.clock.now()
   const nextRec = pruneWorkers(change(await read($, workers)), now, afterReload)
   await update($, workers, () => nextRec)
-  $.ui.status(workerTexts(nextRec, now)?.status)
+  $.ui.status(workerTexts(nextRec, now, 0, await read($, langAtom))?.status)
   return nextRec
 }
 // A short "Edit register.tsx" / "Bash claude plugin test" for the chip: the tool and a clipped target.
@@ -667,7 +771,7 @@ async function finishWorker($: EngineInterface, id: string) {
   if (!run || run.doneAt !== undefined) return
   const at = await $.clock.now()
   await setWorkers($, cur => (cur[id] ? { ...cur, [id]: { ...cur[id]!, doneAt: at, lastAt: at } } : cur))
-  $.ui.toast(`api-worker 끝: ${run.steps}단계 · ~${usd(run.cost)}`)
+  $.ui.toast(tr(await read($, langAtom), `api-worker 끝: ${run.steps}단계 · ~${usd(run.cost)}`, `api-worker done: ${run.steps} steps · ~${usd(run.cost)}`))
   // The band needs a redraw at the 5 s mark. A reload kills this timer; session.start prunes then.
   $.clock.after(WORKER_LINGER_MS, () => {
     // A worker that woke again by then (its doneAt is gone) stays.
@@ -839,13 +943,103 @@ async function setDelegate($: EngineInterface, d: Delegate) {
   await $.store.set('delegate', d)
   await update($, delegateAtom, () => d)
 }
+const isKorean = (v: unknown) => {
+  const s = String(v ?? '').trim().toLowerCase()
+  return s === 'ko' || /^ko[-_.@]/.test(s) || s.includes('korean') || s.includes('한국')
+}
+/** What auto detection gathered. Every field may be missing; `env` is LC_ALL, LC_MESSAGES, LANG in that order. */
+type LangInputs = {
+  setting?: unknown
+  intlLocale?: string
+  navLang?: string
+  env?: readonly (string | undefined)[]
+  osLang?: string
+  timeZone?: string
+}
+type LangSource = 'setting' | 'intl' | 'env' | 'os' | 'timezone' | 'default'
+const present = (v: unknown): v is string => typeof v === 'string' && v.trim() !== ''
+/** The decision, in order: (1) Claude Code's `language` setting; (2) the JS locale, but only when it says Korean
+ *  (a machine with no locale vars reports en-US whatever the person speaks, so English there is no evidence);
+ *  (3) LC_ALL, LC_MESSAGES, LANG, the first one set; (4) the OS language (macOS AppleLanguages, Windows culture);
+ *  (5) the Asia/Seoul time zone means Korean; (6) English. */
+const langSource = (i: LangInputs): { lang: Lang; source: LangSource } => {
+  if (present(i.setting)) return { lang: isKorean(i.setting) ? 'ko' : 'en', source: 'setting' }
+  if (isKorean(i.intlLocale) || isKorean(i.navLang)) return { lang: 'ko', source: 'intl' }
+  const env = (i.env ?? []).find(present)
+  if (env !== undefined) return { lang: isKorean(env) ? 'ko' : 'en', source: 'env' }
+  if (present(i.osLang)) return { lang: isKorean(i.osLang) ? 'ko' : 'en', source: 'os' }
+  if (i.timeZone === 'Asia/Seoul') return { lang: 'ko', source: 'timezone' }
+  return { lang: 'en', source: 'default' }
+}
+export const pickLang = (i: LangInputs): Lang => langSource(i).lang
+/** The first language in `defaults read -g AppleLanguages` output: `(\n    "ko-KR",\n    "en-KR"\n)`. */
+export const parseAppleLanguages = (out: string): string => {
+  const quoted = /"([^"]+)"/.exec(out)
+  if (quoted) return quoted[1]!
+  return /^\s*([A-Za-z][A-Za-z0-9_-]*)\s*,?\s*$/m.exec(out)?.[1] ?? ''
+}
+/** Asks the OS for its language, once: `defaults` on macOS, PowerShell on Windows. Needs `$.process` (CLI only). */
+async function probeOsLang($: EngineInterface): Promise<string> {
+  const platform = String((globalThis as { process?: { platform?: string } }).process?.platform ?? '')
+  const tries: { argv: string[]; parse: (out: string) => string }[] = []
+  if (platform !== 'win32') tries.push({ argv: ['defaults', 'read', '-g', 'AppleLanguages'], parse: parseAppleLanguages })
+  if (platform === 'win32' || platform === '') tries.push({ argv: ['powershell', '-NoProfile', '-Command', '(Get-Culture).Name'], parse: out => out.trim().split(/\s+/)[0] ?? '' })
+  for (const t of tries) {
+    try {
+      const r = await $.process.run(t.argv, { timeoutMs: 2500 })
+      const lang = r.exitCode === 0 ? t.parse(r.stdout) : ''
+      if (lang) return lang
+    } catch {}
+  }
+  return ''
+}
+/** Where the language comes from: `/api-router lang` (stored), else the uiLanguage option, else detection (see langSource).
+ *  The OS command runs only at session.start (`probe`), only when nothing cheaper decided, and its answer is kept in the store. */
+async function resolveLang($: EngineInterface, cfg: Cfg, probe = false): Promise<Lang> {
+  const chosen = (await read($, langChoiceAtom)) !== 'auto' ? await read($, langChoiceAtom) : cfg.uiLanguage
+  if (chosen === 'ko' || chosen === 'en') return chosen
+  const inputs: LangInputs = {}
+  try {
+    inputs.setting = await $.settings.read({ key: 'language' })
+  } catch {}
+  try {
+    inputs.intlLocale = Intl.DateTimeFormat().resolvedOptions().locale
+  } catch {}
+  try {
+    inputs.navLang = (globalThis as { navigator?: { language?: string } }).navigator?.language
+  } catch {}
+  inputs.env = [await $.env.get('LC_ALL'), await $.env.get('LC_MESSAGES'), await $.env.get('LANG')]
+  try {
+    inputs.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  } catch {}
+  if (langSource(inputs).source === 'timezone' || langSource(inputs).source === 'default') {
+    const cached = await $.store.get('osLang')
+    if (present(cached)) inputs.osLang = cached
+    else if (probe) {
+      const os = await probeOsLang($)
+      if (os) {
+        inputs.osLang = os
+        await $.store.set('osLang', os)
+      }
+    }
+  }
+  return pickLang(inputs)
+}
+async function setLang($: EngineInterface, cfg: Cfg, choice: 'auto' | 'ko' | 'en') {
+  await $.store.set('lang', choice)
+  await update($, langChoiceAtom, () => choice)
+  const lang = await resolveLang($, cfg)
+  await update($, langAtom, () => lang)
+  return lang
+}
 const DELEGATE_LABEL: Record<Delegate, string> = { ask: '묻고 넘기기', auto: '바로 넘기기', off: '안 넘기기' }
+const DELEGATE_LABEL_EN: Record<Delegate, string> = { ask: 'Ask first', auto: 'Hand off now', off: 'Never hand off' }
 const delegateRule = (d: Delegate) =>
   d === 'off'
     ? 'Do tool work (files, commands) here; do not hand it to api-worker unless the person asks for it. '
     : d === 'auto'
       ? 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key; the person has said yes to this in advance, so do not ask. Say in one line what you handed over. '
-      : 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line (e.g. "이 작업을 api-worker(API 키)로 넘길까요?"); on a no, do it here. '
+      : 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line, in the language the person is using, asking whether to hand this task to api-worker (billed to the API key); on a no, do it here. '
 
 
 /** How much work goes to the API while routing is ON: 1 big text work only, 2 also multi-step
@@ -859,11 +1053,33 @@ async function setLevel($: EngineInterface, l: Level3) {
   await update($, levelAtom, () => l)
 }
 const STEP_LABEL: Record<Level3, string> = { 1: '가볍게', 2: '보통', 3: '최대' }
+const STEP_LABEL_EN: Record<Level3, string> = { 1: 'Light', 2: 'Normal', 3: 'Max' }
+const STEP_HINT_EN: Record<Level3, string> = {
+  1: 'only big text work, as a batch',
+  2: 'text work as a batch; multi-step file and command work to api-worker',
+  3: 'operator mode: the main session only decides and checks; all coding and agent calls go to api-worker',
+}
 const STEP_HINT: Record<Level3, string> = {
   1: '큰 글 작업만 배치로',
   2: '글 작업은 배치, 여러 단계 파일·명령 작업은 api-worker',
   3: '오퍼레이터 방식: 메인은 판단·확인만, 코드 작성과 에이전트 호출까지 전부 api-worker로',
 }
+const usageText = (lang: Lang) =>
+  [
+    tr(lang, '/api-router 명령', '/api-router commands'),
+    tr(lang, '  /api-router — 대시보드 열기', '  /api-router — open the dashboard'),
+    tr(lang, '  status — 사용량·잔액 요약', '  status — usage and balance summary'),
+    tr(lang, '  on | off | auto — API 보내기 켜기·끄기·자동', '  on | off | auto — API sending on, off or automatic'),
+    tr(lang, '  key — API 키 입력 칸 열기', '  key — open the API key input'),
+    tr(lang, '  ask [opus|sonnet|haiku|fable] <질문> — 모델 없이 바로 API 호출', '  ask [opus|sonnet|haiku|fable] <question> — call the API directly, no model turn'),
+    tr(lang, '  batch [모델] <질문> — 배치 1건 보내기', '  batch [model] <question> — send one batch'),
+    tr(lang, '  result <배치 번호> — 배치 결과 받기', '  result <batch id> — fetch a batch result'),
+    tr(lang, '  balance <구매 크레딧> [프로모 크레딧] — 콘솔 잔액 맞추기', '  balance <purchased credit> [promo credit] — match the console balance'),
+    tr(lang, '  level 1|2|3 — API ON일 때 보낼 양', '  level 1|2|3 — how much to send while API is ON'),
+    tr(lang, '  delegate ask|auto|off — 파일·명령 작업을 api-worker에 넘기는 방식', '  delegate ask|auto|off — how file and command work goes to api-worker'),
+    tr(lang, '  main on|off|auto — 이 세션의 메인 대화 경로', "  main on|off|auto — this session's main chat route"),
+    tr(lang, '  lang auto|ko|en — 표시 언어', '  lang auto|ko|en — display language'),
+  ].join('\n')
 const levelRule = (l: Level3, d: Delegate) =>
   l === 1
     ? 'Routing level 1 (light): send only large text work (many items, long summaries or drafts) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. Do everything else here; use api-worker only when the person asks. '
@@ -875,6 +1091,9 @@ async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) 
   const all: Record<string, { percentUsed: number; resetsAt?: string }> = { ...(await read($, limits)) }
   for (const l of list) all[l.kind] = { percentUsed: l.percentUsed, resetsAt: l.resetsAt }
   await update($, limits, () => all)
+  // A session reading now stands for that window: the usage endpoint no longer fills it in.
+  const own = { ...(list.some(l => l.kind === 'seven_day') ? { viaWeekly: false } : {}), ...(list.some(l => l.kind === 'five_hour') ? { viaFive: false } : {}) }
+  if (Object.keys(own).length > 0) await notePlanUsage($, own)
   const w = list.find(l => l.kind === 'seven_day')
   if (!w) return
   const before = await isRouting($, cfg)
@@ -885,7 +1104,7 @@ async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) 
     await $.store.set('notifiedWindow', windowId)
     const at = await $.clock.now()
     await update($, routedAt, () => at)
-    $.ui.toast(`Weekly usage ${w.percentUsed}% - API routing is on`)
+    $.ui.toast(tr(await read($, langAtom), `주간 사용량 ${w.percentUsed}% - API 라우팅 켜짐`, `Weekly usage ${w.percentUsed}% - API routing is on`))
   }
 }
 
@@ -910,7 +1129,7 @@ async function saveKey($: EngineInterface, cfg: Cfg, raw: string) {
   }
   await $.fs.write(path, `${key}\n`)
   await update($, keyStatus, () => ({ state: 'ok', hint: maskKey(key), message: 'API 연결 확인 완료' }))
-  $.ui.toast('API key saved and verified')
+  $.ui.toast(tr(await read($, langAtom), 'API 키를 저장하고 확인했어요', 'API key saved and verified'))
 }
 
 async function loadKeyStatus($: EngineInterface, cfg: Cfg) {
@@ -1025,21 +1244,22 @@ async function creditLeft($: EngineInterface, cfg: Cfg) {
 async function setBalance($: EngineInterface, cfg: Cfg, raw: string) {
   const amount = Number(raw.replace(/[$,\s]/g, ''))
   if (!Number.isFinite(amount) || amount < 0) {
-    $.ui.toast('Enter the balance as a number, e.g. 50.00')
-    return
+    $.ui.toast(tr(await read($, langAtom), '잔액을 숫자로 입력하세요. 예: 50.00', 'Enter the balance as a number, e.g. 50.00'))
+    return false
   }
   const spentAt = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent), cfg.promoBudget > 0)
   const b: Balance = { amount, at: await $.clock.now(), spentAt }
   await $.store.set('balance', b)
   await update($, balance, () => b)
   await update($, balanceEdit, () => false)
+  return true
 }
 
 async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
   const amount = Number(raw.replace(/[$,\s]/g, ''))
   if (!Number.isFinite(amount) || amount < 0) {
-    $.ui.toast('Enter the promo credit as a number, e.g. 80.00')
-    return
+    $.ui.toast(tr(await read($, langAtom), '프로모 크레딧을 숫자로 입력하세요. 예: 80.00', 'Enter the promo credit as a number, e.g. 80.00'))
+    return false
   }
   const batch = await read($, batchSpent)
   const ask = await read($, askSpent)
@@ -1058,6 +1278,7 @@ async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
   }
   await $.store.set('promoBase', next)
   await update($, promoBase, () => next)
+  return true
 }
 
 async function toggleBalanceEdit($: EngineInterface) {
@@ -1076,13 +1297,13 @@ async function toggleBandItem($: EngineInterface, id: BandItem) {
 }
 
 async function openDash($: EngineInterface) {
-  await $.ui.open({ id: DASH, title: 'API 라우터', focus: true, closeOnEscape: true })
+  await $.ui.open({ id: DASH, title: tr(await read($, langAtom), 'API 라우터', 'API Router'), focus: true, closeOnEscape: true })
 }
 
 async function openKeyPane($: EngineInterface) {
   await dropDraft($)
   await update($, keyView, () => 'auto' as KeyView)
-  await $.ui.open({ id: KEYPANE, title: 'API 키 입력', focus: true, closeOnEscape: true })
+  await $.ui.open({ id: KEYPANE, title: tr(await read($, langAtom), 'API 키 입력', 'Enter API key'), focus: true, closeOnEscape: true })
 }
 
 async function dropDraft($: EngineInterface) {
@@ -1100,7 +1321,7 @@ async function noteDraft($: EngineInterface, cfg: Cfg, value: string) {
   if (verdict === 'ok' && value.trim().length >= 90) await saveFromPane($, cfg, value)
 }
 
-// Save from the key pane (Enter or the 저장 Button): once the key is on file the
+// Save from the key pane (Enter or the Save Button): once the key is on file the
 // draft is dropped, and a verified key moves the person on to the dashboard.
 async function saveFromPane($: EngineInterface, cfg: Cfg, raw: string) {
   await saveKey($, cfg, raw)
@@ -1144,7 +1365,8 @@ async function closeKeyPane($: EngineInterface) {
 async function toggleRouting($: EngineInterface, cfg: Cfg) {
   const next: RouteMode = (await isRouting($, cfg)) ? 'off' : 'on'
   await setMode($, next)
-  $.ui.toast(next === 'on' ? 'API routing ON' : 'API routing OFF')
+  const lang = await read($, langAtom)
+  $.ui.toast(next === 'on' ? tr(lang, 'API 라우팅 켜짐', 'API routing ON') : tr(lang, 'API 라우팅 꺼짐', 'API routing OFF'))
 }
 
 async function setMode($: EngineInterface, m: RouteMode) {
@@ -1165,6 +1387,7 @@ export const register: Register = (on, options) => {
     promoGranted: String(options.promoGranted ?? ''),
     delegate: (['ask', 'auto', 'off'] as const).find(x => x === options.delegate) ?? 'ask',
     level: ([1, 2, 3] as const).find(x => x === Number(options.routeLevel)) ?? 2,
+    uiLanguage: (['auto', 'ko', 'en'] as const).find(x => x === options.uiLanguage) ?? 'auto',
   }
   const { promoBudget } = cfg
 
@@ -1200,6 +1423,10 @@ export const register: Register = (on, options) => {
     if (lv === 1 || lv === 2 || lv === 3) await update($, levelAtom, () => lv)
     const dg = (await $.store.get('delegate')) as Delegate | undefined
     if (dg === 'ask' || dg === 'auto' || dg === 'off') await update($, delegateAtom, () => dg)
+    const lc = await $.store.get('lang')
+    if (lc === 'auto' || lc === 'ko' || lc === 'en') await update($, langChoiceAtom, () => lc)
+    const lang0 = await resolveLang($, cfg, true)
+    await update($, langAtom, () => lang0)
     const saved = (await $.store.get('mode')) as RouteMode | undefined
     if (saved === 'on' || saved === 'off' || saved === 'auto') await update($, mode, () => saved)
     await loadKeyStatus($, cfg)
@@ -1223,8 +1450,8 @@ export const register: Register = (on, options) => {
 
     await $.command.register({
       name: 'api-router',
-      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, level 1|2|3, delegate ask|auto|off, key, status, on, off, auto, balance <purchased> [promo]',
-      argumentHint: '[ask|batch [model] <prompt> | result <id> | level 1|2|3 | delegate ask|auto|off | status | on | off | auto | key | balance <purchased> [promo]]',
+      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, level 1|2|3, delegate ask|auto|off, lang auto|ko|en, key, status, on, off, auto, balance <purchased> [promo]',
+      argumentHint: '[ask|batch [model] <prompt> | result <id> | level 1|2|3 | delegate ask|auto|off | lang auto|ko|en | status | on | off | auto | key | balance <purchased> [promo]]',
     })
 
     await $.tool.register({
@@ -1315,11 +1542,12 @@ export const register: Register = (on, options) => {
     const main = !e.agentId && (await mainOnApi($, cfg))
     if (!worker && !main) return yield* next(e)
     const model = worker ? WORKER_MODEL : apiModelOf(e.model)
-    if (main && e.index === 0) $.ui.toast('메인 대화를 API 키로 보내는 중 (구독 대신)')
+    const uiLang = await read($, langAtom)
+    if (main && e.index === 0) $.ui.toast(tr(await read($, langAtom), '메인 대화를 API 키로 보내는 중 (구독 대신)', 'Sending the main chat through the API key (not the subscription)'))
     const done = (answer: string, stopReason: TurnStepResult['stopReason'], toolUses: { name: string; input: unknown }[] = [], usage: TurnUsage | null = null) =>
       ({ turnId: e.turnId, index: e.index, answer, toolUses, stopReason, usage })
     const fail = function* (why: string) {
-      const text = `${worker ? 'api-worker' : 'api-router'}: API 호출 실패 (${why}). 구독으로 대신 보내지 않았어요.`
+      const text = `${worker ? 'api-worker' : 'api-router'}: ${tr(uiLang, `API 호출 실패 (${why}). 구독으로 대신 보내지 않았어요.`, `API call failed (${why}). Not sent through the subscription instead.`)}`
       yield { kind: 'text' as const, index: 0, text }
       yield { kind: 'stop' as const, stopReason: 'end_turn' as const, usage: null }
       return done(text, 'end_turn')
@@ -1336,28 +1564,43 @@ export const register: Register = (on, options) => {
         : mainPrompt(await $.session.cwd())
     const think = !worker && thinkingOk(messages)
     let m: { content: Record<string, unknown>[]; stop_reason: string; usage: TurnUsage; model?: string }
-    const send = (withThink: boolean) =>
+    const send = (withThink: boolean, retry = false) =>
       call($, cfg, 'POST', `${API}/messages`, {
         model,
-        max_tokens: withThink ? 32000 : 16000,
+        max_tokens: retry ? RETRY_MAX_TOKENS : withThink ? 32000 : 16000,
         ...(withThink ? { thinking: { type: 'adaptive' } } : {}),
-        system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+        system: [
+          { type: 'text', text: system, cache_control: { type: 'ephemeral' } },
+          ...(retry ? [{ type: 'text', text: CUT_NOTE }] : []),
+        ],
         tools: toolsFor(messages, !worker),
         // Without thinking, kept thinking blocks are dropped again.
         messages: withThink ? messages : messages.map(x => ({ ...x, content: x.content.filter(b => b.type !== 'thinking' && b.type !== 'redacted_thinking') })),
       }, { timeoutMs: 600_000 })
+    let usedThink = think
+    let stepCost = 0
+    let retried = false
     try {
       try {
         m = JSON.parse(await send(think))
       } catch (err) {
         // A model or history that refuses thinking gets one try without it.
         if (!think || !/API 400/.test(String((err as Error).message))) throw err
+        usedThink = false
         m = JSON.parse(await send(false))
       }
+      stepCost = costOf(model, m.usage, 1)
+      // A reply cut at the output limit (say, a huge Write) is sent once more with more room and a hint.
+      if (m.stop_reason === 'max_tokens') {
+        retried = true
+        const again: typeof m = JSON.parse(await send(usedThink, true))
+        stepCost += costOf(model, again.usage, 1)
+        m = again
+      }
     } catch (err) {
+      if (stepCost) await addSpent($, cfg, 'ask', stepCost)
       return yield* fail(err instanceof Error ? err.message : String(err))
     }
-    const stepCost = costOf(model, m.usage, 1)
     await addSpent($, cfg, 'ask', stepCost)
     if (worker && e.agentId) {
       const id = e.agentId
@@ -1396,7 +1639,14 @@ export const register: Register = (on, options) => {
     const reasons = ['end_turn', 'tool_use', 'max_tokens', 'stop_sequence', 'refusal', 'model_context_window_exceeded'] as const
     const stopReason = (reasons as readonly string[]).includes(m.stop_reason) ? (m.stop_reason as (typeof reasons)[number]) : 'end_turn'
     if (!answer && !toolUses.length && stopReason !== 'end_turn') {
-      answer = `api-router: API가 빈 답으로 멈췄어요 (${stopReason}).`
+      answer =
+        retried && stopReason === 'max_tokens'
+          ? tr(
+              uiLang,
+              'api-router: 답이 출력 한도(max_tokens)에서 두 번 잘려 쓸 수 있는 내용이 없어요. 한 번에 큰 파일을 쓰지 말고 작은 Edit 여러 번으로 나눠서 다시 시켜 주세요.',
+              'api-router: the reply was cut off twice at the output limit (max_tokens), so nothing usable came back. Ask again in small Edit steps instead of writing a large file at once.',
+            )
+          : tr(uiLang, `api-router: API가 빈 답으로 멈췄어요 (${stopReason}).`, `api-router: the API stopped with an empty reply (${stopReason}).`)
       yield { kind: 'text' as const, index: index++, text: answer }
     }
     const usage = { ...m.usage, model: m.model ?? model }
@@ -1415,10 +1665,13 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'api-router' }, async ($, e) => {
     const arg = String(e.args ?? '').trim()
+    const lang = await read($, langAtom)
+    const t = (ko: string, en: string) => tr(lang, ko, en)
     if (arg === 'key') {
       await openKeyPane($)
-      return { text: '키 입력 칸을 열었어요. 키는 대화에 남지 않고 파일에만 저장돼요.' }
+      return { text: t('키 입력 칸을 열었어요. 키는 대화에 남지 않고 파일에만 저장돼요.', 'Opened the key input. The key is not kept in the conversation, only in a file.') }
     }
+    if (arg === 'help') return { text: usageText(lang) }
     // Model-free API use: works when the subscription is used up, since no model turn runs.
     // Optional model word first: opus | sonnet | haiku | fable.
     const direct = /^(ask|batch)(?:\s+(opus|sonnet|haiku|fable))?\s+([\s\S]+)$/.exec(arg)
@@ -1430,9 +1683,9 @@ export const register: Register = (on, options) => {
         const id = `cmd-${await $.clock.now()}`
         const sent = await submitBatch($, cfg, { items: [{ id, prompt }], model: pick })
         const batchId = /msgbatch_[A-Za-z0-9]+/.exec(sent)?.[0] ?? ''
-        return { text: `${sent}\n결과 보기: /api-router result ${batchId}` }
+        return { text: `${sent}\n${t('결과 보기', 'See the result')}: /api-router result ${batchId}` }
       } catch (err) {
-        return { text: `API 호출 실패: ${String((err as Error).message ?? err)}` }
+        return { text: `${t('API 호출 실패', 'API call failed')}: ${String((err as Error).message ?? err)}` }
       }
     }
     const res = /^result\s+(msgbatch_[A-Za-z0-9]+)$/.exec(arg)
@@ -1440,26 +1693,43 @@ export const register: Register = (on, options) => {
       try {
         return { text: await batchResult($, cfg, res[1]!) }
       } catch (err) {
-        return { text: `결과 조회 실패: ${String((err as Error).message ?? err)}` }
+        return { text: `${t('결과 조회 실패', 'Could not fetch the result')}: ${String((err as Error).message ?? err)}` }
       }
     }
     const bal = /^balance\s+\$?([\d.,]+)(?:\s+\$?([\d.,]+))?$/.exec(arg)
     if (bal) {
       // Purchased first, then promo: the order the console's billing page shows them.
-      await setBalance($, cfg, bal[1]!)
-      if (bal[2]) await setPromo($, cfg, bal[2])
+      const okBalance = await setBalance($, cfg, bal[1]!)
+      const okPromo = okBalance && bal[2] ? await setPromo($, cfg, bal[2]) : true
+      if (!okBalance) return { text: t('잔액을 숫자로 입력하세요. 예: 50.00', 'Enter the balance as a number, e.g. 50.00') }
+      if (!okPromo) return { text: t('프로모 크레딧을 숫자로 입력하세요. 예: 80.00', 'Enter the promo credit as a number, e.g. 80.00') }
     }
     const lArg = /^level\s+([123])$/.exec(arg)
     if (lArg) {
       const l = Number(lArg[1]) as Level3
       await setLevel($, l)
-      return { text: `라우팅 강도: ${l} ${STEP_LABEL[l]} — ${STEP_HINT[l]} (API ON일 때만 적용, 모든 세션)` }
+      return {
+        text: t(
+          `라우팅 강도: ${l} ${STEP_LABEL[l]} — ${STEP_HINT[l]} (API ON일 때만 적용, 모든 세션)`,
+          `Routing level: ${l} ${STEP_LABEL_EN[l]} — ${STEP_HINT_EN[l]} (applies only while API is ON, all sessions)`,
+        ),
+      }
     }
     const dArg = /^delegate\s+(ask|auto|off)$/.exec(arg)
     if (dArg) {
       const d = dArg[1] as Delegate
       await setDelegate($, d)
-      return { text: `api-worker 위임: ${DELEGATE_LABEL[d]} (API ON일 때만 적용, 모든 세션)` }
+      return {
+        text: t(
+          `api-worker 위임: ${DELEGATE_LABEL[d]} (API ON일 때만 적용, 모든 세션)`,
+          `Delegate to api-worker: ${DELEGATE_LABEL_EN[d]} (applies only while API is ON, all sessions)`,
+        ),
+      }
+    }
+    const langArg = /^lang\s+(auto|ko|en)$/.exec(arg)
+    if (langArg) {
+      const picked = await setLang($, cfg, langArg[1] as 'auto' | 'ko' | 'en')
+      return { text: picked === 'ko' ? `표시 언어: 한국어 (설정: ${langArg[1]})` : `Display language: English (setting: ${langArg[1]})` }
     }
     const mainArg = /^main\s+(on|off|auto)$/.exec(arg)
     if (mainArg) {
@@ -1468,12 +1738,21 @@ export const register: Register = (on, options) => {
       return {
         text:
           r === 'on'
-            ? '이 세션의 메인 대화를 지금부터 API 키로 보내요 (정가, 도구는 Read·Write·Edit·Bash). 되돌리려면 /api-router main auto'
+            ? t(
+                '이 세션의 메인 대화를 지금부터 API 키로 보내요 (정가, 도구는 Read·Write·Edit·Bash). 되돌리려면 /api-router main auto',
+                "This session's main chat now goes through the API key (list price; tools are Read, Write, Edit, Bash). To undo: /api-router main auto",
+              )
             : r === 'off'
-              ? '이 세션의 메인 대화는 한도를 다 써도 구독으로만 보내요.'
-              : '자동: 5시간이나 주간 한도가 100%가 되면 메인 대화를 API로 보내고, 초기화되면 구독으로 돌아와요.',
+              ? t('이 세션의 메인 대화는 한도를 다 써도 구독으로만 보내요.', "This session's main chat stays on the subscription even when the limit is used up.")
+              : t(
+                  '자동: 5시간이나 주간 한도가 100%가 되면 메인 대화를 API로 보내고, 초기화되면 구독으로 돌아와요.',
+                  'Auto: when the 5-hour or weekly limit reaches 100%, the main chat goes through the API, and returns to the subscription after the reset.',
+                ),
       }
     }
+    if (!bal && /^balance(\s|$)/.test(arg)) return { text: t('잔액을 숫자로 입력하세요. 예: /api-router balance 50.00 80.00', 'Enter the balance as a number, e.g. /api-router balance 50.00 80.00') }
+    const known = !!bal || arg === '' || arg === 'status' || arg === 'on' || arg === 'off' || arg === 'auto'
+    if (!known) return { text: `${t('알 수 없는 명령', 'Unknown command')}: ${arg.slice(0, 60)}\n${usageText(lang)}` }
     if (arg === 'on' || arg === 'off' || arg === 'auto') await setMode($, arg)
     if (arg === '') await openDash($)
     if (arg === 'status' || arg === '') await pullPlanUsage($, true)
@@ -1483,20 +1762,36 @@ export const register: Register = (on, options) => {
     const a = await read($, askSpent)
     const k = await read($, keyStatus)
     const now = await $.clock.now()
+    const noReading = t('아직 못 읽었어요', 'no reading yet')
+    const routingNow = await isRouting($, cfg)
+    const level = await routeLevelOf($, cfg)
+    const mainOnApiNow = await mainOnApi($, cfg)
     return {
       text: [
-        `mode: ${await read($, mode)} (routing ${(await isRouting($, cfg)) ? 'ON' : 'off'}, threshold ${threshold}%)`,
-        `weekly: ${w ? `${w.percentUsed}%${w.resetsAt ? `, resets ${w.resetsAt}` : ''}` : 'no reading yet'}`,
+        t(
+          `모드: ${await read($, mode)} (라우팅 ${routingNow ? 'ON' : '꺼짐'}, 전환 기준 ${threshold}%)`,
+          `mode: ${await read($, mode)} (routing ${routingNow ? 'ON' : 'off'}, threshold ${threshold}%)`,
+        ),
+        `${t('주간', 'weekly')}: ${w ? `${w.percentUsed}%${w.resetsAt ? `${t(', 초기화 ', ', resets ')}${w.resetsAt}` : ''}` : noReading}`,
         ...windowsOf(await read($, limits))
           .slice(2)
-          .map(x => `${x.label}: ${x.reading ? `${x.reading.percentUsed}%` : 'no reading yet'}`),
-        `promo left (estimate): ${usd(await promoLeft($, cfg, now))}, D-${daysLeft(cfg, now)}`,
-        `purchased credit left (estimate): ${usd((await creditLeft($, cfg)).left)}`,
-        `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`,
-        `key: ${k.hint || 'none'} (${k.message})`,
-        `routing level: ${await routeLevelOf($, cfg)} (1 light, 2 normal, 3 maximum)`,
-        `delegate to api-worker: ${await delegateOf($, cfg)} (applies while routing is ON)`,
-        `main conversation: ${await read($, mainRoute)} (now on ${(await mainOnApi($, cfg)) ? 'the API key' : 'the subscription'})`,
+          .map(x => `${t(x.label, x.labelEn)}: ${x.reading ? `${x.reading.percentUsed}%` : noReading}`),
+        ...(cfg.promoBudget > 0
+          ? [`${t('프로모 남은 금액(추정)', 'promo left (estimate)')}: ${usd(await promoLeft($, cfg, now))}, ${dayText(cfg, daysLeft(cfg, now), lang)}`]
+          : []),
+        `${t('구매 크레딧 남은 금액(추정)', 'purchased credit left (estimate)')}: ${usd((await creditLeft($, cfg)).left)}`,
+        t(`배치 지출(추정): ${usd(b)} / 즉시 호출(추정): ${usd(a)}`, `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`),
+        `${t('키', 'key')}: ${k.hint || t('없음', 'none')} (${keyMessage(lang, k.message)})`,
+        planUsageLine(await read($, planUsage), now, lang),
+        t(`라우팅 강도: ${level} (1 가볍게, 2 보통, 3 최대)`, `routing level: ${level} (1 light, 2 normal, 3 maximum)`),
+        t(
+          `api-worker 위임: ${await delegateOf($, cfg)} (API ON일 때 적용)`,
+          `delegate to api-worker: ${await delegateOf($, cfg)} (applies while routing is ON)`,
+        ),
+        t(
+          `메인 대화: ${await read($, mainRoute)} (지금은 ${mainOnApiNow ? 'API 키' : '구독'})`,
+          `main conversation: ${await read($, mainRoute)} (now on ${mainOnApiNow ? 'the API key' : 'the subscription'})`,
+        ),
       ].join('\n'),
     }
   })
@@ -1580,16 +1875,21 @@ export const register: Register = (on, options) => {
     const mood = moodOf(w !== null, pct, threshold, fresh)
     const level = levelOf(w !== null, pct, threshold)
     const needKey = k.state === 'none' || k.state === 'error'
+    const lang = await read($, langAtom)
 
-    const face = FACE[mood]
+    const face = lang === 'en' ? FACE_EN[mood] : FACE[mood]
     const pctText = w ? `${pct}%` : '–'
-    const until = countdown(w?.resetsAt, now)
-    const resetText = until ? `${until} 초기화` : ''
+    const until = countdown(w?.resetsAt, now, lang)
+    const resetText = until ? tr(lang, `${until} 초기화`, `resets ${until}`) : ''
     const promoText = `~${usd(left)}`
-    const dText = d >= 0 ? `D-${d}` : '만료'
-    const chipShort = routing ? '✨ API' : '구독 중'
-    const chipLong = routing ? (fresh ? '🚀 방금 API로 전환!' : '✨ API로 보내는 중') : '🌱 구독으로 작업 중'
-    const keyLabel = needKey ? '🔑 키 넣기' : '🔑 ✓'
+    const dText = dayText(cfg, d, lang)
+    const chipShort = routing ? '✨ API' : tr(lang, '구독 중', 'Plan')
+    const chipLong = routing
+      ? fresh
+        ? tr(lang, '🚀 방금 API로 전환!', '🚀 Just switched to API!')
+        : tr(lang, '✨ API로 보내는 중', '✨ Sending to API')
+      : tr(lang, '🌱 구독으로 작업 중', '🌱 Working on the plan')
+    const keyLabel = needKey ? tr(lang, '🔑 키 넣기', '🔑 Add key') : '🔑 ✓'
     const m = await read($, mode)
     const credit = await creditLeft($, cfg)
     const creditText = `💳 ~${usd(credit.left)}`
@@ -1612,7 +1912,7 @@ export const register: Register = (on, options) => {
     // Emoji are counted wide, with slack for a font that draws one wider.
     const autoLeft = 100 - threshold
     const autoShort = `🤖 ${autoLeft}%↓`
-    const autoLong = `🤖 주간 ${autoLeft}% 남으면 API`
+    const autoLong = tr(lang, `🤖 주간 ${autoLeft}% 남으면 API`, `🤖 API at ${autoLeft}% weekly left`)
     const wins = windowsOf(await read($, limits))
     const fiveH = wins[0]!
     const fable = wins[2]!
@@ -1650,7 +1950,7 @@ export const register: Register = (on, options) => {
     }
     // The api-worker chip comes next, ahead of every figure but behind the controls: its short
     // form is always drawn while a worker runs, and it widens (mid, then long) as the row has room.
-    const work = workerTexts(await read($, workers), now, await read($, workerTick))
+    const work = workerTexts(await read($, workers), now, await read($, workerTick), lang)
     const chipCost = (s: string) => cellWidth(s) + 4
     let workText = ''
     if (work) {
@@ -1688,7 +1988,7 @@ export const register: Register = (on, options) => {
     const longAuto = showAuto && take(cellWidth(autoLong) - cellWidth(autoShort))
     const showReset = has('weekly') && resetText !== '' && take(cellWidth(resetText) + 3)
     const longChip = has('routing') && take(cellWidth(chipLong) - cellWidth(chipShort))
-    const longDash = has('dash') && take(cellWidth(' 대시보드'))
+    const longDash = has('dash') && take(cellWidth(tr(lang, ' 대시보드', ' Dashboard')))
     const weekWidth = showWeekGauge && take(6) ? 16 : 10
 
     const mini = (x: Win) => (
@@ -1788,7 +2088,7 @@ export const register: Register = (on, options) => {
             <Button key="band-key" label={keyLabel} hotkey="k" dimColor onPress={() => openKeyPane($)} />
           )}
           {has('dash') ? (
-            <Button key="band-dash" label={longDash ? '📊 대시보드' : '📊'} hotkey="d" onPress={() => openDash($)} />
+            <Button key="band-dash" label={longDash ? tr(lang, '📊 대시보드', '📊 Dashboard') : '📊'} hotkey="d" onPress={() => openDash($)} />
           ) : null}
         </Box>
       </Box>
@@ -1798,6 +2098,11 @@ export const register: Register = (on, options) => {
   // Dashboard pane: a hero card with the weekly figure, then pastel cards of Box gauges.
   on('ui.render', { component: 'Pane', requestId: DASH }, async ($, e) => {
     const { Box, Text, Button, Link, Input } = $.ui.resolve(e)
+    const lang = await read($, langAtom)
+    const t = (ko: string, en: string) => tr(lang, ko, en)
+    const face = (mm: Mood) => (lang === 'en' ? FACE_EN[mm] : FACE[mm])
+    const stepLabel = (l: Level3) => (lang === 'en' ? STEP_LABEL_EN[l] : STEP_LABEL[l])
+    const delegateLabel = (d: Delegate) => (lang === 'en' ? DELEGATE_LABEL_EN[d] : DELEGATE_LABEL[d])
     const cols = e.props.bodyColumns
     const G = Math.max(12, Math.min(60, cols - 10))
     const w = await read($, weekly)
@@ -1816,12 +2121,12 @@ export const register: Register = (on, options) => {
     const d = daysLeft(cfg, now)
     const left = await promoLeft($, cfg, now)
     const promoAt = await promoBaseOf($, cfg)
-    const total = Math.max(1, Math.ceil((Date.parse(cfg.promoExpires) - (Date.parse(cfg.promoGranted) || 0)) / 86_400_000))
+    const total = hasExpiry(cfg) ? Math.max(1, Math.ceil((Date.parse(cfg.promoExpires) - (Date.parse(cfg.promoGranted) || 0)) / 86_400_000)) : 1
     const pct = w?.percentUsed ?? 0
     const mood = moodOf(w !== null, pct, threshold, fresh)
     const level = levelOf(w !== null, pct, threshold)
     const needKey = k.state === 'none' || k.state === 'error'
-    const until = countdown(w?.resetsAt, now)
+    const until = countdown(w?.resetsAt, now, lang)
     const clock = resetClock(w?.resetsAt)
     const gap = Math.round((threshold - pct) * 10) / 10
 
@@ -1834,9 +2139,9 @@ export const register: Register = (on, options) => {
         </Text>
         <Box flexDirection="row" gap={1} alignItems="center">
           {HSvg && ICONS[STATUS_ICON[mood]] ? (
-            <HSvg source={gifSvg(ICONS[STATUS_ICON[mood]]!, 22)} alt={FACE[mood]} width={22} height={22} />
+            <HSvg source={gifSvg(ICONS[STATUS_ICON[mood]]!, 22)} alt={face(mood)} width={22} height={22} />
           ) : null}
-          <Text color={INK} weight="semibold">{HSvg && ICONS[STATUS_ICON[mood]] ? FACE[mood] : `● ${FACE[mood]}`}</Text>
+          <Text color={INK} weight="semibold">{HSvg && ICONS[STATUS_ICON[mood]] ? face(mood) : `● ${face(mood)}`}</Text>
         </Box>
       </Box>
     )
@@ -1864,7 +2169,7 @@ export const register: Register = (on, options) => {
     const statusChip = (
       <Box flexShrink={0} paddingX={1} backgroundColor={routing ? (fresh ? PINK : BUTTER) : MINT}>
         <Text color={INK} weight="bold">
-          {routing ? (fresh ? '🚀 방금 API로 전환!' : '✨ API로 보내는 중') : '🌱 구독으로 작업 중'}
+          {routing ? (fresh ? t('🚀 방금 API로 전환!', '🚀 Just switched to API!') : t('✨ API로 보내는 중', '✨ Sending to API')) : t('🌱 구독으로 작업 중', '🌱 Working on the plan')}
         </Text>
       </Box>
     )
@@ -1874,32 +2179,32 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column" paddingX={1}>
           <Box flexDirection="row" gap={1} alignItems="center">
             <Box paddingX={1} backgroundColor={LEVEL_FILL[level]}>
-              <Text color={INK} weight="bold">{`● ${FACE[mood]}`}</Text>
+              <Text color={INK} weight="bold">{`● ${face(mood)}`}</Text>
             </Box>
             <Text color={LEVEL_TEXT[level]} weight="bold" size="heading" tabular>
               {w ? `${pct}%` : '–'}
             </Text>
           </Box>
           {gauge(Box, pct / 100, Math.max(8, Math.min(24, cols - 2)), LEVEL_FILL[level], threshold / 100)}
-          <Text color="inactive" wrap="truncate-end">{`💗 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} (추정)`}</Text>
+          <Text color="inactive" wrap="truncate-end">{`💗 ~${usd(left)} · ${dayText(cfg, d, lang)} ${t('(추정)', '(est.)')}`}</Text>
         </Box>
       )
     }
 
     // Weekly hero: where the threshold tick sits under the gauge.
     const mk = Math.min(G - 1, Math.max(0, Math.round((threshold / 100) * G)))
-    const tickRight = `▲ 전환 기준 ${threshold}%`
+    const tickRight = t(`▲ 전환 기준 ${threshold}%`, `▲ switch at ${threshold}%`)
     const tickFits = mk + cellWidth(tickRight) <= G
     const hello = !w
-      ? '아직 사용량을 못 읽었어요'
+      ? t('아직 사용량을 못 읽었어요', 'No usage reading yet')
       : gap <= 0
-        ? `이번 주 ${pct}% 썼어요 · 기준을 넘었어요!`
-        : `이번 주 ${pct}% 썼어요`
+        ? t(`이번 주 ${pct}% 썼어요 · 기준을 넘었어요!`, `Used ${pct}% this week · over the limit!`)
+        : t(`이번 주 ${pct}% 썼어요`, `Used ${pct}% this week`)
     const sub = !w
-      ? '조금만 기다리면 알려 줄게요 💤'
+      ? t('조금만 기다리면 알려 줄게요 💤', "I'll tell you in a moment 💤")
       : gap <= 0
-        ? `기준(${threshold}%)을 ${-gap}%p 넘었어요`
-        : `기준(${threshold}%)까지 ${gap}%p 남았어요`
+        ? t(`기준(${threshold}%)을 ${-gap}%p 넘었어요`, `${-gap} pts over the ${threshold}% limit`)
+        : t(`기준(${threshold}%)까지 ${gap}%p 남았어요`, `${gap} pts to the ${threshold}% limit`)
 
     // Promo: burn-down against the days left, from the 7-day average.
     const recent: string[] = []
@@ -1909,19 +2214,22 @@ export const register: Register = (on, options) => {
     const avg = week / 7
     const maxDay = Math.max(0.01, ...recent.map(day => days[day] ?? 0))
     const leftFrac = left / Math.max(0.01, promoBudget)
-    const timeFrac = Math.max(0, d) / total
-    const projected = left - avg * Math.max(0, d)
+    const noExpiry = !hasExpiry(cfg)
+    const timeFrac = noExpiry ? 0 : Math.max(0, d) / total
+    const projected = noExpiry ? left : left - avg * Math.max(0, d)
     const forecast =
       d < 0
-        ? { color: 'error', text: '프로모션 기간이 끝났어요 🥲' }
+        ? { color: 'error', text: t('프로모션 기간이 끝났어요 🥲', 'The promo period has ended 🥲') }
         : left <= 0
-          ? { color: 'error', text: '프로모 크레딧을 다 쓴 것 같아요 (추정)' }
+          ? { color: 'error', text: t('프로모 크레딧을 다 쓴 것 같아요 (추정)', 'The promo credit looks used up (est.)') }
+          : noExpiry
+            ? { color: 'inactive', text: t(`만료일을 정하지 않았어요 · ~${usd(left)} 남았어요 (추정)`, `No expiry set · ~${usd(left)} left (est.)`) }
           : avg <= 0
-            ? { color: 'warning', text: `요즘 안 썼어요 · 이대로면 ~${usd(left)} 가 그냥 사라져요 🥺` }
+            ? { color: 'warning', text: t(`요즘 안 썼어요 · 이대로면 ~${usd(left)} 가 그냥 사라져요 🥺`, `Not used lately · at this rate ~${usd(left)} will just vanish 🥺`) }
             : projected > 0
-              ? { color: 'warning', text: `이대로면 만료 전 ~${usd(projected)} 남아요 (하루 평균 ~${usd(avg)})` }
-              : { color: 'error', text: `이대로면 약 ${Math.max(1, Math.floor(left / avg))}일 뒤 다 써요 (하루 평균 ~${usd(avg)})` }
-    const perDay = d > 0 && left > 0 ? `알뜰하게 다 쓰려면 하루 ~${usd(left / d)}` : ''
+              ? { color: 'warning', text: t(`이대로면 만료 전 ~${usd(projected)} 남아요 (하루 평균 ~${usd(avg)})`, `At this rate ~${usd(projected)} is left at expiry (avg ~${usd(avg)}/day)`) }
+              : { color: 'error', text: t(`이대로면 약 ${Math.max(1, Math.floor(left / avg))}일 뒤 다 써요 (하루 평균 ~${usd(avg)})`, `At this rate it runs out in ~${Math.max(1, Math.floor(left / avg))} days (avg ~${usd(avg)}/day)`) }
+    const perDay = !noExpiry && d > 0 && left > 0 ? t(`알뜰하게 다 쓰려면 하루 ~${usd(left / d)}`, `To use it all, ~${usd(left / d)} a day`) : ''
 
     const barMax = Math.max(6, G - 20)
     const labelW = 10
@@ -1934,11 +2242,11 @@ export const register: Register = (on, options) => {
     // With API ON the API money leads; with it OFF, the plan's usage does.
     const usageCard = (
       <Box key="card-usage" flexDirection="column" borderStyle="round" borderColor={MINT} paddingX={2}>
-          {head('dashboard', '📈', '구독 사용량 한눈에')}
+          {head('dashboard', '📈', t('구독 사용량 한눈에', 'Subscription usage at a glance'))}
           {(open.usage ? usageWins : usageWins.slice(0, 2)).map(x => (
             <Box key={`win-${x.id}`} flexDirection="row" gap={1} alignItems="center">
               <Box width={14} flexShrink={0}>
-                <Text weight="semibold">{`${x.icon} ${x.label}`}</Text>
+                <Text weight="semibold">{`${x.icon} ${lang === 'en' ? x.labelEn : x.label}`}</Text>
               </Box>
               {gauge(Box, (x.reading?.percentUsed ?? 0) / 100, Math.max(8, G - 34), winFill(x.reading?.percentUsed ?? 0))}
               <Text color={x.reading ? winText(x.reading.percentUsed) : 'inactive'} weight="bold" tabular>
@@ -1946,12 +2254,12 @@ export const register: Register = (on, options) => {
               </Text>
               <Text color="inactive" wrap="truncate-end">
                 {x.reading
-                  ? countdown(x.reading.resetsAt, now)
-                    ? `${countdown(x.reading.resetsAt, now)} 초기화`
+                  ? countdown(x.reading.resetsAt, now, lang)
+                    ? t(`${countdown(x.reading.resetsAt, now, lang)} 초기화`, `resets ${countdown(x.reading.resetsAt, now, lang)}`)
                     : ''
                   : x.icon === '🪶'
-                    ? '로그인 사용량에서 읽는 중이에요 · 5분마다 갱신'
-                    : '아직 못 읽었어요'}
+                    ? t('로그인 사용량에서 읽는 중이에요 · 5분마다 갱신', 'Read from your login usage · refreshes every 5 min')
+                    : t('아직 못 읽었어요', 'Not read yet')}
               </Text>
             </Box>
           ))}
@@ -1960,26 +2268,26 @@ export const register: Register = (on, options) => {
     const creditCard = (
       <Box key="card-credit" flexDirection="column" borderStyle="round" borderColor={SKY} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
-            {head('credit', '💳', '남은 API 크레딧')}
+            {head('credit', '💳', t('남은 API 크레딧', 'API credit left'))}
             <Text color={credit.left < 5 ? 'error' : 'success'} weight="bold" size="title" tabular>
               {`~${usd(credit.left)}`}
             </Text>
           </Box>
           {gauge(Box, bal.amount > 0 ? credit.left / bal.amount : 0, G, SKY)}
-          {open.credit ? <Text color="inactive">{`콘솔 잔액 ${usd(bal.amount)} (${balDate} 확인) − 그 뒤 쓴 돈 ~${usd(sinceSpent)} · 추정`}</Text> : null}
-          {open.credit && promoBudget > 0 ? <Text color="inactive">{`💗 프로모 ~${usd(left)} · ${d >= 0 ? `D-${d}` : '만료'} · API 사용은 프로모부터 써요`}</Text> : null}
+          {open.credit ? <Text color="inactive">{t(`콘솔 잔액 ${usd(bal.amount)} (${balDate} 확인) − 그 뒤 쓴 돈 ~${usd(sinceSpent)} · 추정`, `Console balance ${usd(bal.amount)} (checked ${balDate}) − spent since ~${usd(sinceSpent)} · est.`)}</Text> : null}
+          {open.credit && promoBudget > 0 ? <Text color="inactive">{t(`💗 프로모 ~${usd(left)} · ${dayText(cfg, d, lang)} · API 사용은 프로모부터 써요`, `💗 Promo ~${usd(left)} · ${dayText(cfg, d, lang)} · API use draws on the promo first`)}</Text> : null}
           {!open.credit ? null : editingBalance ? (
             <Box flexDirection="row" gap={1} alignItems="center">
-              <Text>구매 크레딧 $</Text>
-              <Input key="balance" label="구매 크레딧" placeholder="50.00" submitLabel="저장" autoFocus onSubmit={value => setBalance($, cfg, value)} />
-              {promoBudget > 0 ? <Text>프로모 $</Text> : null}
-              {promoBudget > 0 ? <Input key="promo" label="프로모 크레딧" placeholder="80.00" submitLabel="저장" onSubmit={value => setPromo($, cfg, value)} /> : null}
-              <Button key="balance-cancel" label="닫기" onPress={() => toggleBalanceEdit($)} />
+              <Text>{t('구매 크레딧 $', 'Purchased credit $')}</Text>
+              <Input key="balance" label={t('구매 크레딧', 'Purchased credit')} placeholder="50.00" submitLabel={t('저장', 'Save')} autoFocus onSubmit={value => setBalance($, cfg, value)} />
+              {promoBudget > 0 ? <Text>{t('프로모 $', 'Promo $')}</Text> : null}
+              {promoBudget > 0 ? <Input key="promo" label={t('프로모 크레딧', 'Promo credit')} placeholder="80.00" submitLabel={t('저장', 'Save')} onSubmit={value => setPromo($, cfg, value)} /> : null}
+              <Button key="balance-cancel" label={t('닫기', 'Close')} onPress={() => toggleBalanceEdit($)} />
             </Box>
           ) : (
             <Box flexDirection="row" gap={1} alignItems="center">
-              <Button key="balance-edit" label="✏️ 콘솔 값 맞추기 (b)" hotkey="b" onPress={() => toggleBalanceEdit($)} />
-              <Link key="billing" href={BILLING_URL} label="💳 콘솔에서 확인 ↗" />
+              <Button key="balance-edit" label={t('✏️ 콘솔 값 맞추기 (b)', '✏️ Match console (b)')} hotkey="b" onPress={() => toggleBalanceEdit($)} />
+              <Link key="billing" href={BILLING_URL} label={t('💳 콘솔에서 확인 ↗', '💳 Check in console ↗')} />
             </Box>
           )}
         </Box>
@@ -1989,7 +2297,7 @@ export const register: Register = (on, options) => {
     const promoCard = !open.credit ? (
       <Box key="card-promo" flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
-            {head('promo', '💗', '프로모 크레딧')}
+            {head('promo', '💗', t('프로모 크레딧', 'Promo credit'))}
             <Text weight="bold" size="title" tabular>
               {`~${usd(left)}`}
             </Text>
@@ -1999,30 +2307,30 @@ export const register: Register = (on, options) => {
     ) : (
       <Box key="card-promo" flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
-            {head('promo', '💗', '프로모 크레딧')}
+            {head('promo', '💗', t('프로모 크레딧', 'Promo credit'))}
             <Text weight="bold" size="title" tabular>
               {`~${usd(left)}`}
             </Text>
-            <Text color="inactive">{`남았어요 / ${usd(promoBudget)} · 콘솔 ${usd(promoAt.amount)} (${String(kst(promoAt.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(promoAt.at).getUTCDate()).padStart(2, '0')}) − 그 뒤 API ~${usd(Math.max(0, promoSpent(promoAt, spent, asked)))}`}</Text>
+            <Text color="inactive">{t(`남았어요 / ${usd(promoBudget)} · 콘솔 ${usd(promoAt.amount)} (${String(kst(promoAt.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(promoAt.at).getUTCDate()).padStart(2, '0')}) − 그 뒤 API ~${usd(Math.max(0, promoSpent(promoAt, spent, asked)))}`, `left / ${usd(promoBudget)} · console ${usd(promoAt.amount)} (${String(kst(promoAt.at).getUTCMonth() + 1).padStart(2, '0')}/${String(kst(promoAt.at).getUTCDate()).padStart(2, '0')}) − API since ~${usd(Math.max(0, promoSpent(promoAt, spent, asked)))}`)}</Text>
           </Box>
           <Box flexDirection="row" gap={1} alignItems="center">
             <Box width={labelW} flexShrink={0}>
-              <Text color="inactive">🍬 크레딧</Text>
+              <Text color="inactive">{t('🍬 크레딧', '🍬 Credit')}</Text>
             </Box>
             {gauge(Box, leftFrac, barMax, PINK)}
             <Text tabular>{`${Math.round(clamp01(leftFrac) * 100)}%`}</Text>
           </Box>
           <Box flexDirection="row" gap={1} alignItems="center">
             <Box width={labelW} flexShrink={0}>
-              <Text color="inactive">📅 기간</Text>
+              <Text color="inactive">{t('📅 기간', '📅 Period')}</Text>
             </Box>
             {gauge(Box, timeFrac, barMax, d <= 2 ? PEACH : LAVENDER)}
             <Text color={d <= 2 ? 'error' : 'text'} tabular>
-              {d >= 0 ? `D-${d}` : '만료'}
+              {dayText(cfg, d, lang)}
             </Text>
           </Box>
           <Text color={forecast.color}>{forecast.text}</Text>
-          {perDay ? <Text color="inactive">{`${perDay} · 금액은 모두 추정`}</Text> : null}
+          {perDay ? <Text color="inactive">{`${perDay} · ${t('금액은 모두 추정', 'all amounts are estimates')}`}</Text> : null}
         </Box>
     )
 
@@ -2032,14 +2340,14 @@ export const register: Register = (on, options) => {
       <Box key={`row-${id}`} flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
         <Text weight="bold" color="inactive">{title}</Text>
         <Text weight="bold">{summary}</Text>
-        <Button key={`sec-${id}`} label={`${open[id] ? '접기 ▴' : '자세히 ▾'} (${SECTION_KEY[id]})`} hotkey={SECTION_KEY[id]} dimColor={!open[id]} onPress={() => toggleDashSection($, id)} />
+        <Button key={`sec-${id}`} label={`${open[id] ? t('접기 ▴', 'Less ▴') : t('자세히 ▾', 'More ▾')} (${SECTION_KEY[id]})`} hotkey={SECTION_KEY[id]} dimColor={!open[id]} onPress={() => toggleDashSection($, id)} />
       </Box>
     )
     const pctOf = (id: string) => {
       const r = usageWins.find(x => x.id === id)?.reading
       return r ? `${r.percentUsed}%` : '–'
     }
-    const MODE_LABEL: Record<RouteMode, string> = { auto: '자동', on: '항상 API', off: '끄기' }
+    const MODE_LABEL: Record<RouteMode, string> = lang === 'en' ? { auto: 'Auto', on: 'Always API', off: 'Off' } : { auto: '자동', on: '항상 API', off: '끄기' }
 
     return (
       <Box flexDirection="column" gap={1} padding={1}>
@@ -2048,22 +2356,22 @@ export const register: Register = (on, options) => {
             {heroTile}
             <Box flexDirection="column">
               <Text weight="bold" size="heading">
-                {routing ? `💳 API 남은 돈 ~${usd(left + credit.left)}` : `${LEVEL_EMOJI[level]} ${hello}`}
+                {routing ? t(`💳 API 남은 돈 ~${usd(left + credit.left)}`, `💳 API money left ~${usd(left + credit.left)}`) : `${LEVEL_EMOJI[level]} ${hello}`}
               </Text>
               <Text color={routing ? 'inactive' : gap <= 0 && w ? 'error' : 'inactive'}>
-                {routing ? `${promoBudget > 0 ? `프로모 ~${usd(left)} 먼저 · ` : ''}구매 크레딧 ~${usd(credit.left)} · ${hello}` : `${sub} · 💳 API 남은 돈 ~${usd(left + credit.left)}`}
+                {routing ? t(`${promoBudget > 0 ? `프로모 ~${usd(left)} 먼저 · ` : ''}구매 크레딧 ~${usd(credit.left)} · ${hello}`, `${promoBudget > 0 ? `Promo ~${usd(left)} first · ` : ''}Purchased credit ~${usd(credit.left)} · ${hello}`) : t(`${sub} · 💳 API 남은 돈 ~${usd(left + credit.left)}`, `${sub} · 💳 API money left ~${usd(left + credit.left)}`)}
               </Text>
             </Box>
           </Box>
           <Box flexDirection="row" gap={1} alignItems="center" marginTop={1}>
             {statusChip}
             {routing ? (
-              <Button key="switch" label="🟢 API로 보내기 ON · 끄기 (a)" hotkey="a" variant="primary" onPress={() => toggleRouting($, cfg)} />
+              <Button key="switch" label={t('🟢 API로 보내기 ON · 끄기 (a)', '🟢 Send to API ON · turn off (a)')} hotkey="a" variant="primary" onPress={() => toggleRouting($, cfg)} />
             ) : (
-              <Button key="switch" label="⚪ API로 보내기 OFF · 켜기 (a)" hotkey="a" onPress={() => toggleRouting($, cfg)} />
+              <Button key="switch" label={t('⚪ API로 보내기 OFF · 켜기 (a)', '⚪ Send to API OFF · turn on (a)')} hotkey="a" onPress={() => toggleRouting($, cfg)} />
             )}
             {m !== 'auto' ? (
-              <Button key="switch-auto" label="🤖 자동으로" dimColor onPress={() => setMode($, 'auto')} />
+              <Button key="switch-auto" label={t('🤖 자동으로', '🤖 Back to auto')} dimColor onPress={() => setMode($, 'auto')} />
             ) : null}
           </Box>
         </Box>
@@ -2071,39 +2379,39 @@ export const register: Register = (on, options) => {
         {needKey ? (
           <Box flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
             <Text weight="bold" size="heading">
-              🔑 시작하기 · 키를 넣으면 바로 시작해요
+              {t('🔑 시작하기 · 키를 넣으면 바로 시작해요', '🔑 Get started · add a key and go')}
             </Text>
             <Box flexDirection="row" gap={1}>
               <Text color={stepColor(1)} weight="bold">{`${stepMark(1)} ①`}</Text>
-              <Link key="getkey" href={KEYS_URL} label="🔑 키 받기 ↗" />
-              <Text color="inactive">콘솔에서 새 키 만들기</Text>
+              <Link key="getkey" href={KEYS_URL} label={t('🔑 키 받기 ↗', '🔑 Get a key ↗')} />
+              <Text color="inactive">{t('콘솔에서 새 키 만들기', 'Create a new key in the console')}</Text>
             </Box>
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text color={stepColor(2)} weight="bold">{`${stepMark(2)} ②`}</Text>
-              <Text>📋 붙여넣고 저장</Text>
-              <Button key="key" label="🔑 키 넣기 (k)" hotkey="k" variant="primary" onPress={() => openKeyPane($)} />
+              <Text>{t('📋 붙여넣고 저장', '📋 Paste and save')}</Text>
+              <Button key="key" label={t('🔑 키 넣기 (k)', '🔑 Add key (k)')} hotkey="k" variant="primary" onPress={() => openKeyPane($)} />
             </Box>
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text color={stepColor(3)} weight="bold">{`${stepMark(3)} ③`}</Text>
-              <Text>✅ 확인</Text>
-              <Text color="inactive">테스트 호출 없이 /v1/models 확인</Text>
+              <Text>{t('✅ 확인', '✅ Verify')}</Text>
+              <Text color="inactive">{t('테스트 호출 없이 /v1/models 확인', 'Checks /v1/models, no test call')}</Text>
             </Box>
             {k.state === 'error' ? (
               <Box flexDirection="row" gap={1} alignItems="center">
-                <Text color="error">{k.hint ? `⚠️ ${k.hint} · ${k.message}` : `⚠️ ${k.message}`}</Text>
-                {k.hint ? <Button key="retry" label="다시 시도 (r)" hotkey="r" onPress={() => recheckKey($, cfg)} /> : null}
+                <Text color="error">{k.hint ? `⚠️ ${k.hint} · ${keyMessage(lang, k.message)}` : `⚠️ ${keyMessage(lang, k.message)}`}</Text>
+                {k.hint ? <Button key="retry" label={t('다시 시도 (r)', 'Retry (r)')} hotkey="r" onPress={() => recheckKey($, cfg)} /> : null}
               </Box>
             ) : null}
           </Box>
         ) : null}
 
-        {sectionRow('usage', '① 구독 사용량', `5시간 ${pctOf('five_hour')} · 주간 ${pctOf('seven_day')}`)}
+        {sectionRow('usage', t('① 구독 사용량', '① Subscription usage'), t(`5시간 ${pctOf('five_hour')} · 주간 ${pctOf('seven_day')}`, `5h ${pctOf('five_hour')} · Weekly ${pctOf('seven_day')}`))}
         {usageCard}
 
         {open.usage ? (
         <Box flexDirection="column" borderStyle="round" borderColor={LEVEL_FILL[level]} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
-            {head('weekly', LEVEL_EMOJI[level], '주간 구독 사용량')}
+            {head('weekly', LEVEL_EMOJI[level], t('주간 구독 사용량', 'Weekly subscription usage'))}
             <Text color={LEVEL_TEXT[level]} weight="bold" size="title" tabular>
               {w ? `${pct}%` : '–'}
             </Text>
@@ -2118,19 +2426,19 @@ export const register: Register = (on, options) => {
             </Box>
           ) : (
             <Box flexDirection="row" width={mk + 1} justifyContent="flex-end">
-              <Text color="inactive" wrap="truncate-end">{`전환 기준 ${threshold}% ▲`}</Text>
+              <Text color="inactive" wrap="truncate-end">{t(`전환 기준 ${threshold}% ▲`, `switch at ${threshold}% ▲`)}</Text>
             </Box>
           )}
-          {until ? <Text color="inactive">{`⏰ ${until} 초기화${clock ? ` (${clock})` : ''}`}</Text> : null}
+          {until ? <Text color="inactive">{`⏰ ${t(`${until} 초기화`, `resets ${until}`)}${clock ? ` (${clock})` : ''}`}</Text> : null}
         </Box>
         ) : null}
 
         {sectionRow(
           'credit',
-          '② 남은 API 크레딧',
+          t('② 남은 API 크레딧', '② API credit left'),
           promoLead
-            ? `프로모 ~${usd(left)} · API ~${usd(credit.left)}`
-            : `API ~${usd(credit.left)}${promoBudget > 0 ? ' · 프로모 소진' : ''}`,
+            ? t(`프로모 ~${usd(left)} · API ~${usd(credit.left)}`, `Promo ~${usd(left)} · API ~${usd(credit.left)}`)
+            : `API ~${usd(credit.left)}${promoBudget > 0 ? t(' · 프로모 소진', ' · promo used up') : ''}`,
         )}
         {open.credit
           ? promoLead
@@ -2140,12 +2448,12 @@ export const register: Register = (on, options) => {
             ? promoCard
             : creditCard}
 
-        {sectionRow('route', '③ 라우팅 (API로 보낸 일)', `7일 지출 ~${usd(week)}`)}
+        {sectionRow('route', t('③ 라우팅 (API로 보낸 일)', '③ Routing (sent to the API)'), t(`7일 지출 ~${usd(week)}`, `7-day spend ~${usd(week)}`))}
         {open.route ? (
         <Box flexDirection="column" borderStyle="round" borderColor={SKY} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="flex-end">
-            {head('dashboard', '📊', '최근 7일 API 지출')}
-            <Text color="inactive">추정</Text>
+            {head('dashboard', '📊', t('최근 7일 API 지출', 'API spend, last 7 days'))}
+            <Text color="inactive">{t('추정', 'est.')}</Text>
           </Box>
           {recent.map(day => {
             const v = days[day] ?? 0
@@ -2154,7 +2462,7 @@ export const register: Register = (on, options) => {
               <Box key={`day-${day}`} flexDirection="row" gap={1} alignItems="center">
                 <Box width={labelW} flexShrink={0}>
                   <Text color={day === today ? 'text' : 'inactive'} weight={day === today ? 'bold' : 'regular'}>
-                    {dayLabel(day)}
+                    {dayLabel(day, lang)}
                   </Text>
                 </Box>
                 {n > 0 ? (
@@ -2168,102 +2476,102 @@ export const register: Register = (on, options) => {
               </Box>
             )
           })}
-          <Text color="inactive">{`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`}</Text>
+          <Text color="inactive">{t(`7일 합계 ~${usd(week)} · 하루 평균 ~${usd(avg)}`, `7-day total ~${usd(week)} · avg ~${usd(avg)}/day`)}</Text>
         </Box>
         ) : null}
 
         <Box flexDirection="column" borderStyle="round" borderColor={MINT} paddingX={2}>
-          {head('routing', '🚀', '라우팅 요약')}
+          {head('routing', '🚀', t('라우팅 요약', 'Routing summary'))}
           <Box flexDirection="row" gap={2}>
             <Text>
-              배치 <Text weight="bold">{`${batches}건`}</Text>
+              {t('배치', 'Batches')} <Text weight="bold">{t(`${batches}건`, `${batches}`)}</Text>
             </Text>
             <Text>
-              배치 지출 <Text weight="bold">{`~${usd(spent)}`}</Text>
+              {t('배치 지출', 'Batch spend')} <Text weight="bold">{`~${usd(spent)}`}</Text>
             </Text>
             <Text color="success">
-              아낀 돈 <Text weight="bold">{`~${usd(spent)}`}</Text>
+              {t('아낀 돈', 'Saved')} <Text weight="bold">{`~${usd(spent)}`}</Text>
             </Text>
           </Box>
           {spendTotal > 0 ? (
             <Box flexDirection="row" gap={1} alignItems="center">
               {gauge(Box, spent / spendTotal, barMax, MINT)}
-              <Text color="inactive">{`배치 ${Math.round((spent / spendTotal) * 100)}% · 즉시 ${Math.round((asked / spendTotal) * 100)}%`}</Text>
+              <Text color="inactive">{t(`배치 ${Math.round((spent / spendTotal) * 100)}% · 즉시 ${Math.round((asked / spendTotal) * 100)}%`, `Batch ${Math.round((spent / spendTotal) * 100)}% · Instant ${Math.round((asked / spendTotal) * 100)}%`)}</Text>
             </Box>
           ) : null}
-          <Text color="inactive">{`아낀 돈 = 정가 대비 배치 반값 기준 · 즉시 호출 ~${usd(asked)} · 실제 청구는 콘솔 기준 (모두 추정)`}</Text>
+          <Text color="inactive">{t(`아낀 돈 = 정가 대비 배치 반값 기준 · 즉시 호출 ~${usd(asked)} · 실제 청구는 콘솔 기준 (모두 추정)`, `Saved = half price for batches vs. list price · instant calls ~${usd(asked)} · the console bill is what counts (all estimates)`)}</Text>
         </Box>
 
-        {sectionRow('settings', '④ 설정', `${MODE_LABEL[m]} · ${lv} ${STEP_LABEL[lv]} · ${DELEGATE_LABEL[dg]}`)}
+        {sectionRow('settings', t('④ 설정', '④ Settings'), `${MODE_LABEL[m]} · ${lv} ${stepLabel(lv)} · ${delegateLabel(dg)}`)}
         {open.settings ? (
         <Box key="settings-cards" flexDirection="column" gap={1}>
         <Box flexDirection="column" borderStyle="round" borderColor={LAVENDER} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="center">
-            {head('apion', '🎛', 'API로 보내기 설정')}
+            {head('apion', '🎛', t('API로 보내기 설정', 'Send-to-API settings'))}
             {m === 'auto' ? (
-              <Button key="auto" label="자동 (1)" hotkey="1" variant="primary" onPress={() => setMode($, 'auto')} />
+              <Button key="auto" label={`${MODE_LABEL.auto} (1)`} hotkey="1" variant="primary" onPress={() => setMode($, 'auto')} />
             ) : (
-              <Button key="auto" label="자동 (1)" hotkey="1" onPress={() => setMode($, 'auto')} />
+              <Button key="auto" label={`${MODE_LABEL.auto} (1)`} hotkey="1" onPress={() => setMode($, 'auto')} />
             )}
             {m === 'on' ? (
-              <Button key="on" label="항상 API (2)" hotkey="2" variant="primary" onPress={() => setMode($, 'on')} />
+              <Button key="on" label={`${MODE_LABEL.on} (2)`} hotkey="2" variant="primary" onPress={() => setMode($, 'on')} />
             ) : (
-              <Button key="on" label="항상 API (2)" hotkey="2" onPress={() => setMode($, 'on')} />
+              <Button key="on" label={`${MODE_LABEL.on} (2)`} hotkey="2" onPress={() => setMode($, 'on')} />
             )}
             {m === 'off' ? (
-              <Button key="off" label="끄기 (3)" hotkey="3" variant="primary" onPress={() => setMode($, 'off')} />
+              <Button key="off" label={`${MODE_LABEL.off} (3)`} hotkey="3" variant="primary" onPress={() => setMode($, 'off')} />
             ) : (
-              <Button key="off" label="끄기 (3)" hotkey="3" onPress={() => setMode($, 'off')} />
+              <Button key="off" label={`${MODE_LABEL.off} (3)`} hotkey="3" onPress={() => setMode($, 'off')} />
             )}
           </Box>
           <Text color="inactive">
             {m === 'auto'
-              ? `자동: 주간 남은 양이 ${100 - threshold}% 이하가 되면 알아서 켜져요`
+              ? t(`자동: 주간 남은 양이 ${100 - threshold}% 이하가 되면 알아서 켜져요`, `Auto: turns on by itself when the weekly amount left drops to ${100 - threshold}% or less`)
               : m === 'on'
-                ? '항상 API: 주간 사용량과 상관없이 무거운 글 작업을 API로 보내요'
-                : '끄기: 모든 작업을 구독으로만 해요'}
+                ? t('항상 API: 주간 사용량과 상관없이 무거운 글 작업을 API로 보내요', 'Always API: sends heavy text work to the API whatever the weekly usage')
+                : t('끄기: 모든 작업을 구독으로만 해요', 'Off: all work stays on the plan')}
           </Text>
           <Box flexDirection="row" gap={1} alignItems="center">
-            <Text color="inactive">🤖 자동 전환 기준(주간 사용)</Text>
+            <Text color="inactive">{t('🤖 자동 전환 기준(주간 사용)', '🤖 Auto-switch limit (weekly use)')}</Text>
             <Button key="th-down" label="−5 (m)" hotkey="m" onPress={() => bumpThreshold($, cfg, -5)} />
             <Text weight="bold" tabular>{`${threshold}%`}</Text>
             <Button key="th-up" label="+5 (p)" hotkey="p" onPress={() => bumpThreshold($, cfg, 5)} />
             <Text color="inactive">(50–95)</Text>
           </Box>
-          <Text color="inactive">{m === 'auto' ? '🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요' : '✋ 손으로 고정됨 · 자동으로 돌아가려면 1'}</Text>
-          <Text color={m === 'auto' ? 'claude' : 'inactive'}>{`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`}</Text>
+          <Text color="inactive">{m === 'auto' ? t('🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요', '🤖 Auto mode · press the switch to fix it by hand') : t('✋ 손으로 고정됨 · 자동으로 돌아가려면 1', '✋ Fixed by hand · press 1 to go back to auto')}</Text>
+          <Text color={m === 'auto' ? 'claude' : 'inactive'}>{t(`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`, `🤖 Auto mode rule: when the weekly amount left is ${100 - threshold}% or less (${threshold}% or more used), heavy text work goes to the API (batch, half price).`)}</Text>
           <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-            <Text>📶 ON일 때 보낼 양</Text>
+            <Text>{t('📶 ON일 때 보낼 양', '📶 How much to send when ON')}</Text>
             {([1, 2, 3] as const).map(l =>
               lv === l ? (
-                <Button key={`level-${l}`} label={`✓ ${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} variant="primary" onPress={() => setLevel($, l)} />
+                <Button key={`level-${l}`} label={`✓ ${l} ${stepLabel(l)} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} variant="primary" onPress={() => setLevel($, l)} />
               ) : (
-                <Button key={`level-${l}`} label={`${l} ${STEP_LABEL[l]} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} dimColor onPress={() => setLevel($, l)} />
+                <Button key={`level-${l}`} label={`${l} ${stepLabel(l)} (${'zcv'[l - 1]})`} hotkey={'zcv'[l - 1]!} dimColor onPress={() => setLevel($, l)} />
               ),
             )}
           </Box>
-          <Text color="inactive">{`📶 ${lv} ${STEP_LABEL[lv]}: ${STEP_HINT[lv]}`}</Text>
+          <Text color="inactive">{`📶 ${lv} ${stepLabel(lv)}: ${lang === 'en' ? STEP_HINT_EN[lv] : STEP_HINT[lv]}`}</Text>
           <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-            <Text>🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로</Text>
+            <Text>{t('🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로', '🤝 When ON, hand file and command work to api-worker (API key)')}</Text>
             {(['ask', 'auto', 'off'] as const).map((d, i) =>
               dg === d ? (
-                <Button key={`delegate-${d}`} label={`✓ ${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} variant="primary" onPress={() => setDelegate($, d)} />
+                <Button key={`delegate-${d}`} label={`✓ ${delegateLabel(d)} (${'qwe'[i]})`} hotkey={'qwe'[i]!} variant="primary" onPress={() => setDelegate($, d)} />
               ) : (
-                <Button key={`delegate-${d}`} label={`${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} dimColor onPress={() => setDelegate($, d)} />
+                <Button key={`delegate-${d}`} label={`${delegateLabel(d)} (${'qwe'[i]})`} hotkey={'qwe'[i]!} dimColor onPress={() => setDelegate($, d)} />
               ),
             )}
           </Box>
         </Box>
 
         <Box flexDirection="column" borderStyle="round" borderColor={PEACH} paddingX={2}>
-          {head('dashboard', '🧩', '채팅창 위 띠에 보일 항목')}
-          <Text color="inactive">띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요</Text>
+          {head('dashboard', '🧩', t('채팅창 위 띠에 보일 항목', 'Items shown in the band above the chat'))}
+          <Text color="inactive">{t('띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요', 'This is the band order · press to turn an item on or off · money leads when API is ON, usage when OFF · when narrow, the least important drop first')}</Text>
           <Box flexDirection="row" gap={1} flexWrap="wrap">
             {bandOrder(routing).map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
               bandOff[item.id] ? (
-                <Button key={`band-${item.id}`} label={`○ ${item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
+                <Button key={`band-${item.id}`} label={`○ ${lang === 'en' ? BAND_LABEL_EN[item.id] : item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
               ) : (
-                <Button key={`band-${item.id}`} label={`✓ ${item.label}`} variant="primary" onPress={() => toggleBandItem($, item.id)} />
+                <Button key={`band-${item.id}`} label={`✓ ${lang === 'en' ? BAND_LABEL_EN[item.id] : item.label}`} variant="primary" onPress={() => toggleBandItem($, item.id)} />
               ),
             )}
           </Box>
@@ -2273,14 +2581,14 @@ export const register: Register = (on, options) => {
           <Box flexDirection="column" borderStyle="round" borderColor={BUTTER} paddingX={2}>
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text weight="bold" size="heading">
-                🔑 API 키
+                {t('🔑 API 키', '🔑 API key')}
               </Text>
-              <Text color={keyColor}>{k.hint ? `${k.hint} · ${k.message}` : k.message}</Text>
+              <Text color={keyColor}>{k.hint ? `${k.hint} · ${keyMessage(lang, k.message)}` : keyMessage(lang, k.message)}</Text>
             </Box>
             <Box flexDirection="row" gap={1} alignItems="center">
-              <Button key="key" label="키 바꾸기 (k)" hotkey="k" onPress={() => openKeyPane($)} />
-              <Button key="retry" label="연결 확인 (r)" hotkey="r" onPress={() => recheckKey($, cfg)} />
-              <Link key="getkey" href={KEYS_URL} label="키 받기 ↗" />
+              <Button key="key" label={t('키 바꾸기 (k)', 'Change key (k)')} hotkey="k" onPress={() => openKeyPane($)} />
+              <Button key="retry" label={t('연결 확인 (r)', 'Check connection (r)')} hotkey="r" onPress={() => recheckKey($, cfg)} />
+              <Link key="getkey" href={KEYS_URL} label={t('키 받기 ↗', 'Get a key ↗')} />
             </Box>
           </Box>
         )}
@@ -2293,6 +2601,8 @@ export const register: Register = (on, options) => {
   // Key entry pane: the key goes straight to the file, never to the conversation.
   on('ui.render', { component: 'Pane', requestId: KEYPANE }, async ($, e) => {
     const { Box, Text, Input, Button, Link } = $.ui.resolve(e)
+    const lang = await read($, langAtom)
+    const t = (ko: string, en: string) => tr(lang, ko, en)
     const k = await read($, keyStatus)
     const view = await read($, keyView)
     const check = await read($, keyCheck)
@@ -2305,12 +2615,12 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column" gap={1} padding={1}>
           <Text weight="bold" size="heading">
-            🗑 저장된 키를 지울까요?
+            {t('🗑 저장된 키를 지울까요?', '🗑 Delete the saved key?')}
           </Text>
-          <Text color="inactive">{`${k.hint || '키'} · 지우면 API 라우팅이 멈춰요. 콘솔의 키 자체는 그대로예요.`}</Text>
+          <Text color="inactive">{`${k.hint || t('키', 'key')} · ${t('지우면 API 라우팅이 멈춰요. 콘솔의 키 자체는 그대로예요.', 'Deleting it stops API routing. The key in the console stays as it is.')}`}</Text>
           <Box flexDirection="row" gap={1}>
-            <Button key="wipe" label="지우기 (y)" hotkey="y" variant="primary" onPress={() => clearKey($, cfg)} />
-            <Button key="cancel" label="취소 (n)" hotkey="n" onPress={() => setKeyView($, 'auto')} />
+            <Button key="wipe" label={t('지우기 (y)', 'Delete (y)')} hotkey="y" variant="primary" onPress={() => clearKey($, cfg)} />
+            <Button key="cancel" label={t('취소 (n)', 'Cancel (n)')} hotkey="n" onPress={() => setKeyView($, 'auto')} />
           </Box>
         </Box>
       )
@@ -2320,32 +2630,32 @@ export const register: Register = (on, options) => {
       return (
         <Box flexDirection="column" gap={1} padding={1}>
           <Text weight="bold" size="heading">
-            🔑 Anthropic API 키
+            {t('🔑 Anthropic API 키', '🔑 Anthropic API key')}
           </Text>
           <Box flexDirection="column" borderStyle="round" borderColor={keyFill} paddingX={2} paddingY={1}>
             <Text color={keyColor} weight="bold" size="heading">
               {k.state === 'ok'
-                ? '🎉 연결됐어요!'
+                ? t('🎉 연결됐어요!', '🎉 Connected!')
                 : k.state === 'error'
-                  ? '⚠️ 확인에 실패했어요'
-                  : '🔒 키가 저장돼 있어요'}
+                  ? t('⚠️ 확인에 실패했어요', '⚠️ The check failed')
+                  : t('🔒 키가 저장돼 있어요', '🔒 A key is saved')}
             </Text>
             <Text mono>{k.hint}</Text>
-            <Text color={k.state === 'error' ? 'error' : 'inactive'}>{k.message}</Text>
+            <Text color={k.state === 'error' ? 'error' : 'inactive'}>{keyMessage(lang, k.message)}</Text>
           </Box>
           <Box flexDirection="row" gap={1}>
             {k.state === 'error' ? (
-              <Button key="retry" label="다시 시도 (t)" hotkey="t" variant="primary" onPress={() => recheckKey($, cfg)} />
+              <Button key="retry" label={t('다시 시도 (t)', 'Retry (t)')} hotkey="t" variant="primary" onPress={() => recheckKey($, cfg)} />
             ) : (
-              <Button key="retry" label="연결 확인 (t)" hotkey="t" onPress={() => recheckKey($, cfg)} />
+              <Button key="retry" label={t('연결 확인 (t)', 'Check connection (t)')} hotkey="t" onPress={() => recheckKey($, cfg)} />
             )}
-            <Button key="again" label="다시 입력 (r)" hotkey="r" onPress={() => setKeyView($, 'edit')} />
-            <Button key="ask-wipe" label="지우기 (x)" hotkey="x" onPress={() => setKeyView($, 'confirm')} />
+            <Button key="again" label={t('다시 입력 (r)', 'Enter again (r)')} hotkey="r" onPress={() => setKeyView($, 'edit')} />
+            <Button key="ask-wipe" label={t('지우기 (x)', 'Delete (x)')} hotkey="x" onPress={() => setKeyView($, 'confirm')} />
           </Box>
-          <Text color="inactive">{`저장 위치: ${path}`}</Text>
+          <Text color="inactive">{`${t('저장 위치', 'Saved at')}: ${path}`}</Text>
           <Box flexDirection="row" gap={1}>
-            <Button key="dash" label="📊 대시보드 (d)" hotkey="d" onPress={() => openDash($)} />
-            <Button key="close" label="닫기 (esc)" onPress={() => closeKeyPane($)} />
+            <Button key="dash" label={t('📊 대시보드 (d)', '📊 Dashboard (d)')} hotkey="d" onPress={() => openDash($)} />
+            <Button key="close" label={t('닫기 (esc)', 'Close (esc)')} onPress={() => closeKeyPane($)} />
           </Box>
         </Box>
       )
@@ -2355,51 +2665,51 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column" gap={1} padding={1}>
         <Box flexDirection="row" gap={1} alignItems="center">
           <Text weight="bold" size="heading">
-            키를 넣으면 바로 시작해요 🔑
+            {t('키를 넣으면 바로 시작해요 🔑', 'Add a key and you are ready 🔑')}
           </Text>
         </Box>
         <Box flexDirection="column" borderStyle="round" borderColor={PINK} paddingX={2}>
           <Box flexDirection="row" gap={1} alignItems="center">
             <Text weight="bold">① 🔑</Text>
-            <Link key="getkey" href={KEYS_URL} label="키 받기 ↗" />
-            <Text color="inactive">콘솔에서 새 키를 만들고 복사해요</Text>
+            <Link key="getkey" href={KEYS_URL} label={t('키 받기 ↗', 'Get a key ↗')} />
+            <Text color="inactive">{t('콘솔에서 새 키를 만들고 복사해요', 'Create a new key in the console and copy it')}</Text>
           </Box>
           <Box flexDirection="row" gap={1}>
             <Text weight="bold">② 📋</Text>
-            <Text>붙여넣기 — 아래 칸에 넣고 Enter 또는 저장</Text>
+            <Text>{t('붙여넣기 — 아래 칸에 넣고 Enter 또는 저장', 'Paste — put it in the field below, then press Enter or Save')}</Text>
           </Box>
           <Box flexDirection="row" gap={1}>
             <Text weight="bold">③ ✅</Text>
-            <Text>확인</Text>
-            <Text color="inactive">테스트 호출 없이 /v1/models 로 연결만 봐요</Text>
+            <Text>{t('확인', 'Verify')}</Text>
+            <Text color="inactive">{t('테스트 호출 없이 /v1/models 로 연결만 봐요', 'Only checks /v1/models, no test call')}</Text>
           </Box>
         </Box>
         <Input
           key="apikey"
-          label="API 키"
-          placeholder="sk-ant-api03-…"
-          submitLabel="저장"
+          label={t('API 키', 'API key')}
+          placeholder="sk-ant-…"
+          submitLabel={t('저장', 'Save')}
           autoFocus
           onInput={value => noteDraft($, cfg, value)}
           onSubmit={value => saveFromPane($, cfg, value)}
         />
         <Text color={check === 'ok' ? 'success' : check === 'empty' ? 'inactive' : 'warning'}>
           {check === 'ok'
-            ? '✨ 형식 OK · Enter 또는 저장을 누르세요'
+            ? t('✨ 형식 OK · Enter 또는 저장을 누르세요', '✨ Format OK · press Enter or Save')
             : check === 'bad'
-              ? '⚠️ sk-ant- 로 시작해야 해요'
+              ? t('⚠️ sk-ant- 로 시작해야 해요', '⚠️ It must start with sk-ant-')
               : check === 'short'
-                ? '조금 더 길어야 해요 · 키 전체를 붙여넣었는지 확인해 주세요'
-                : '🤫 키는 대화에 남지 않고 파일에만 저장돼요'}
+                ? t('조금 더 길어야 해요 · 키 전체를 붙여넣었는지 확인해 주세요', 'It should be longer · check that you pasted the whole key')
+                : t('🤫 키는 대화에 남지 않고 파일에만 저장돼요', '🤫 The key is not kept in the conversation, only in a file')}
         </Text>
-        {k.state === 'error' && k.message ? <Text color="error">{k.message}</Text> : null}
+        {k.state === 'error' && k.message ? <Text color="error">{keyMessage(lang, k.message)}</Text> : null}
         <Box flexDirection="row" gap={1}>
-          <Button key="save" label="저장" variant="primary" onPress={() => saveDraft($, cfg)} />
-          {view === 'edit' ? <Button key="cancel" label="취소" onPress={() => setKeyView($, 'auto')} /> : null}
-          <Button key="dash" label="📊 대시보드" onPress={() => openDash($)} />
-          <Button key="close" label="닫기 (esc)" onPress={() => closeKeyPane($)} />
+          <Button key="save" label={t('저장', 'Save')} variant="primary" onPress={() => saveDraft($, cfg)} />
+          {view === 'edit' ? <Button key="cancel" label={t('취소', 'Cancel')} onPress={() => setKeyView($, 'auto')} /> : null}
+          <Button key="dash" label={t('📊 대시보드', '📊 Dashboard')} onPress={() => openDash($)} />
+          <Button key="close" label={t('닫기 (esc)', 'Close (esc)')} onPress={() => closeKeyPane($)} />
         </Box>
-        <Text color="inactive">{`저장 위치: ${path}`}</Text>
+        <Text color="inactive">{`${t('저장 위치', 'Saved at')}: ${path}`}</Text>
       </Box>
     )
   })
