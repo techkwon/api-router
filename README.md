@@ -2,6 +2,15 @@
 
 Claude Code 모드(mod)입니다. 구독 사용량(5시간·주간·모델별 주간)을 채팅창 위 띠와 대시보드에 보여 주고, 주간 한도가 차 가면 무거운 글 작업을 **내 API 키로 Claude Message Batches API**(반값)에 보냅니다. API 크레딧과 프로모션 크레딧 잔액도 추정해 보여 줍니다.
 
+> **⚠️ 실제 과금 안내**
+>
+> 이 모드로 API에 보내는 것은 모두 **내 API 키로 실제 과금**됩니다. 프로모션 크레딧을 먼저 쓰고, 다 쓰면 구매한 크레딧에서 빠집니다.
+> 라우팅 레벨 3(오퍼레이터 방식)이나 메인 대화 API 전환은 작업 한 시간에 **몇 달러**가 들 수 있습니다.
+> 처음에는 **레벨 2**로 시작하고 `delegate`는 `ask`로 두세요.
+> 화면의 금액은 추정치입니다. `/api-router sync`로 콘솔 값에 맞춰 바로잡으세요.
+
+![api-router 대시보드](assets/screenshot-dashboard.png)
+
 ## 설치
 
 터미널에서 Claude Code를 열고 프롬프트에 입력합니다.
@@ -11,6 +20,8 @@ Claude Code 모드(mod)입니다. 구독 사용량(5시간·주간·모델별 �
 ```
 
 `Add marketplace?`에 `y`, 범위는 user(기본)를 고릅니다.
+
+Claude Code 최신 버전 권장(오래된 버전에서는 키 삭제·sync 자동 요청 등 일부 기능이 대체 동작으로 바뀝니다)
 
 셸에서 설치할 때:
 
@@ -71,9 +82,27 @@ API 보내기가 켜져 있으면 Claude가 `api-routing` 스킬에 따라 대�
 ## 알아 둘 점
 
 - **금액은 추정치입니다.** 응답의 토큰 사용량과 공식 단가로 계산합니다. 가끔 콘솔 값으로 다시 맞추면 오차가 0으로 돌아갑니다.
-- **모델별 주간 사용량(예: Fable)** 은 Claude Code의 `/usage`가 쓰는 비공개 주소(`api.anthropic.com/api/oauth/usage`)에서 5분마다 읽습니다. 모드는 토큰을 보지 않고 Claude Code 엔진의 `authorize` 기능으로 인증합니다. 공식 문서에 없는 주소라 바뀌면 그 칸은 "–"로 돌아갑니다.
+- **API 키는 암호화하지 않고 저장됩니다.** `~/.claude/api-router/key` 파일(Windows: `%USERPROFILE%\.claude\api-router\key`)에 그대로 들어 있어, 내 계정으로 도는 프로그램은 누구나 읽을 수 있습니다. 지우려면 키 입력 칸(`/api-router key`)에서 지우거나 파일을 삭제하세요. 이 모드용으로 **따로 만든 키**를 쓰고, 문제가 생기면 Console에서 폐기하세요.
+- **비공개 사용량 주소를 씁니다.** 모델별 주간 사용량(예: Fable)은 Claude Code의 `/usage`가 쓰는 비공개 주소(`api.anthropic.com/api/oauth/usage`)에서 5분마다 읽습니다. 모드는 토큰을 보지 않고 Claude Code 엔진의 `authorize` 기능으로 인증합니다. 공식 문서에 없는 주소라 바뀔 수 있습니다. 바뀌면 사용량 칸은 "–"로 보이고, 자동 전환은 세션이 직접 읽은 값으로 대신 판단합니다.
 - 각자 **자기 API 키와 자기 크레딧**으로 쓰세요. 크레딧은 계정 주인만 쓸 수 있고 남에게 넘길 수 없습니다(Anthropic 크레딧 약관).
 - Anthropic의 공식 제품이 아닙니다.
+
+## Windows
+
+- 설치 명령은 macOS·Linux와 같습니다.
+- Windows에서는 표시 언어가 English로 잡힐 수 있습니다. 한국어로 보려면 `/api-router lang ko`를 입력하세요.
+- 경로의 `~`는 `%USERPROFILE%`입니다. 예: `%USERPROFILE%\.claude\api-router\key`
+- 상태 띠의 `usage endpoint: …`(한국어는 `사용량 주소: …`)로 사용량 읽기가 되는지 알 수 있습니다.
+- 문제는 GitHub Issues에 알려 주세요: https://github.com/techkwon/api-router/issues
+
+## 업데이트
+
+```
+/plugin marketplace update techkwon
+/plugin update api-router@techkwon
+```
+
+그다음 새 세션을 시작하세요.
 
 ## 개발
 
@@ -83,3 +112,5 @@ claude plugin test .
 ```
 
 아이콘 GIF(`hooks/icons.ts`)는 Codex 이미지 생성으로 그린 그림을 변환한 것입니다.
+
+License: MIT

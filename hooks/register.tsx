@@ -296,6 +296,17 @@ async function keyPath($: EngineInterface, cfg: Cfg) {
   return `${home ?? ''}/.claude/api-router/key`
 }
 
+// Sets `key` only while it is unset. Newer engines answer `{ isSet }` to `{ ifVersion: 0 }`.
+// Older ones take two arguments and answer nothing, so there the key is read first (not atomic).
+async function claimOnce($: EngineInterface, key: string): Promise<boolean> {
+  const had = await $.store.get(key)
+  // The third argument goes through a spread so both type versions accept the call.
+  const args = [key, 1, { ifVersion: 0 }] as unknown as [string, unknown]
+  const r: unknown = await $.store.set(...args)
+  if (r && typeof r === 'object' && 'isSet' in r) return Boolean((r as { isSet: unknown }).isSet)
+  return had === undefined
+}
+
 async function apiKey($: EngineInterface, cfg: Cfg): Promise<string> {
   const path = await keyPath($, cfg)
   let raw = ''
@@ -320,7 +331,8 @@ async function call(
   // The key goes only to the Anthropic API, never to another host a response names.
   if (!url.startsWith(`${API}/`)) throw new Error(`Refusing to send the API key to ${url.split('?')[0]}`)
   const key = opts.key ?? (await apiKey($, cfg))
-  const res = await $.http.fetch(url, {
+  // Typed loosely: older engines have no `timeoutMs` in HttpInit and ignore it.
+  const init: Record<string, unknown> = {
     method,
     headers: {
       'x-api-key': key,
@@ -329,7 +341,8 @@ async function call(
     },
     body: body === undefined ? undefined : JSON.stringify(body),
     timeoutMs: opts.timeoutMs ?? 120_000,
-  })
+  }
+  const res = await $.http.fetch(url, init as Parameters<typeof $.http.fetch>[1])
   if (!res.ok) {
     let detail = res.text.slice(0, 300)
     try {
@@ -408,12 +421,13 @@ async function pullPlanUsage($: EngineInterface, force = false) {
   try {
     const auth = await $.session.authorize()
     if (!auth || auth.kind !== 'bearer') return
-    const res = await $.http.fetch(PLAN_USAGE_URL, {
+    const init: Record<string, unknown> = {
       method: 'GET',
       headers: { 'anthropic-beta': 'oauth-2025-04-20' },
       auth: auth.handle,
-      timeoutMs: 15_000,
-    })
+      timeoutMs: 15_000, // older engines ignore it
+    }
+    const res = await $.http.fetch(PLAN_USAGE_URL, init as Parameters<typeof $.http.fetch>[1])
     if (!res.ok) {
       await notePlanUsage($, { failAt: now, failMsg: `HTTP ${res.status}` })
       return
@@ -516,9 +530,9 @@ async function batchResult($: EngineInterface, cfg: Cfg, id: string) {
   }
   // Claim the batch first: only the call whose conditional write lands counts it,
   // so two sessions or a parallel call never add the same batch twice.
-  const claim = await $.store.set(`counted:${id}`, 1, { ifVersion: 0 })
+  const claimed = await claimOnce($, `counted:${id}`)
   const legacy = ((await $.store.get('countedBatches')) ?? []) as string[]
-  if (claim.isSet && !legacy.includes(id)) {
+  if (claimed && !legacy.includes(id)) {
     await addSpent($, cfg, 'batch', cost)
     const count = Number((await $.store.get('batchCount')) ?? 0) + 1
     await $.store.set('batchCount', count)
@@ -1259,6 +1273,59 @@ async function creditLeft($: EngineInterface, cfg: Cfg) {
   return { left: Math.min(b.amount, Math.max(0, b.amount - (spentNow - b.spentAt))), at: b.at }
 }
 
+// Estimate accuracy: just before new console figures replace the baselines, keep what the mod itself
+// estimated, so the next status can say how far the estimate was off since the previous sync.
+type SyncRecord = {
+  at: number
+  estCredit: number
+  estPromo: number
+  realCredit: number
+  realPromo: number
+  ledger: number // batch + immediate-call spend recorded by the mod at this sync
+  prevAt: number | null
+  prevReal: number | null // previous sync's real credit + promo
+  spentSinceLast: number | null // ledger delta since the previous sync (the mod's estimate)
+  actualSinceLast: number | null // real drop in credit + promo since the previous sync
+}
+async function recordSync($: EngineInterface, cfg: Cfg, realCredit: number, realPromo?: number): Promise<SyncRecord> {
+  const now = await $.clock.now()
+  const estCredit = (await creditLeft($, cfg)).left
+  const estPromo = await promoLeft($, cfg, now)
+  const ledger = (await read($, batchSpent)) + (await read($, askSpent))
+  const prev = (await $.store.get('lastSync')) as SyncRecord | undefined
+  const real2 = realPromo ?? estPromo // a promo not read this time is taken as the estimate
+  const rec: SyncRecord = {
+    at: now,
+    estCredit,
+    estPromo,
+    realCredit,
+    realPromo: real2,
+    ledger,
+    prevAt: prev ? prev.at : null,
+    prevReal: prev ? prev.realCredit + prev.realPromo : null,
+    spentSinceLast: prev && Number.isFinite(prev.ledger) ? Math.max(0, ledger - prev.ledger) : null,
+    actualSinceLast: prev ? prev.realCredit + prev.realPromo - (realCredit + real2) : null,
+  }
+  await $.store.set('lastSync', rec)
+  return rec
+}
+function syncLine(lang: Lang, r: SyncRecord | undefined): string | null {
+  if (!r || r.prevAt === null || r.spentSinceLast === null || r.actualSinceLast === null || r.actualSinceLast < 0.005) return null
+  const actual = r.actualSinceLast
+  const est = r.spentSinceLast
+  const pct = Math.round((Math.abs(actual - est) / actual) * 100)
+  const verdict = pct < 3
+    ? tr(lang, '거의 같음', 'about the same')
+    : est < actual
+      ? tr(lang, `추정이 ${pct}% 적음`, `estimate ${pct}% low`)
+      : tr(lang, `추정이 ${pct}% 많음`, `estimate ${pct}% high`)
+  return tr(
+    lang,
+    `지난 동기화 이후: 실제 ~${usd(actual)} · 추정 ~${usd(est)} (${verdict})`,
+    `Since last sync: actual ~${usd(actual)} · estimated ~${usd(est)} (${verdict})`,
+  )
+}
+
 async function setBalance($: EngineInterface, cfg: Cfg, raw: string) {
   const amount = Number(raw.replace(/[$,\s]/g, ''))
   if (!Number.isFinite(amount) || amount < 0) {
@@ -1316,6 +1383,8 @@ async function setBalances($: EngineInterface, cfg: Cfg, e: BalanceInput): Promi
   await applyOverrides($, cfg)
   const credit = e.credit as number
   const promo = e.promo as number | undefined
+  // Before the new figures land: what the mod itself estimated, against what the console says.
+  const drift = await recordSync($, cfg, credit, promo)
   let total = e.promoTotal as number | undefined
   // A promo larger than the known total means the total is at least that much.
   if (total === undefined && promo !== undefined && promo > cfg.promoBudget) total = promo
@@ -1332,6 +1401,7 @@ async function setBalances($: EngineInterface, cfg: Cfg, e: BalanceInput): Promi
   if (promo !== undefined) await setPromo($, cfg, String(promo))
   await markPromoExpiry($, cfg)
   const now = await $.clock.now()
+  const line = syncLine(await read($, langAtom), drift)
   return [
     `Set as of now: purchased credit ${usd(credit)}`,
     promo !== undefined ? `promo credit left ${usd(promo)}` : null,
@@ -1339,7 +1409,7 @@ async function setBalances($: EngineInterface, cfg: Cfg, e: BalanceInput): Promi
     typeof e.promoExpires === 'string' ? `promo expires ${e.promoExpires} (${dayText(cfg, daysLeft(cfg, now), 'en')})` : null,
   ]
     .filter(Boolean)
-    .join(', ') + '.'
+    .join(', ') + '.' + (line ? `\n${line}` : '')
 }
 
 async function toggleBalanceEdit($: EngineInterface) {
@@ -1406,14 +1476,24 @@ async function setKeyView($: EngineInterface, view: KeyView) {
 
 async function clearKey($: EngineInterface, cfg: Cfg) {
   const path = await keyPath($, cfg)
+  // `$.fs.remove` exists only in newer engines; older ones blank the file instead (the key reader treats a blank file as no key).
+  // Called in place (never bound), so an engine without it throws and the catch falls back.
+  let removed = false
   try {
-    await $.fs.remove(path)
-  } catch {
-    await $.fs.write(path, '')
-  }
+    await ($.fs as unknown as { remove: (p: string) => Promise<void> }).remove(path)
+    removed = true
+  } catch {}
+  if (!removed) await $.fs.write(path, '')
   await dropDraft($)
   await update($, keyView, () => 'auto' as KeyView)
-  await update($, keyStatus, () => ({ state: 'none', hint: '', message: '키를 지웠어요' }))
+  const lang = await read($, langAtom)
+  await update($, keyStatus, () => ({
+    state: 'none',
+    hint: '',
+    message: removed
+      ? '키를 지웠어요'
+      : tr(lang, `키를 비웠어요. 파일(${path})은 남아 있으니 원하면 직접 삭제하세요`, `Key cleared. The file (${path}) is still there; delete it yourself if you like`),
+  }))
 }
 
 async function closeKeyPane($: EngineInterface) {
@@ -1772,7 +1852,8 @@ export const register: Register = (on, options) => {
       // Mechanism: $.prompt.submit with `consent` starts a model turn from this typed command (the model then
       // browses and calls api_set_balance). If the host refuses it, the text below tells the person what to say.
       try {
-        await $.prompt.submit({ text: syncPrompt(lang), asUser: true, consent: 'Typed /api-router sync' })
+        // Typed loosely: older engines have no `consent` in PromptSubmitArgs; if submit refuses, the catch below answers.
+        await $.prompt.submit({ text: syncPrompt(lang), asUser: true, consent: 'Typed /api-router sync' } as Parameters<typeof $.prompt.submit>[0])
         return { text: t('Claude에게 콘솔 잔액 맞추기를 맡겼어요. 숫자만 읽고, 로그인이 필요하면 직접 해 주세요.', 'Asked Claude to sync the balances from the console. Only the numbers are read; sign in yourself if asked.') }
       } catch {
         return { text: t('Claude에게 "콘솔 잔액 맞춰줘"라고 말하세요. (숫자만 읽고, 로그인은 직접 합니다)', 'Ask Claude: "sync my API balance from the console". (Only the numbers are read; you sign in yourself.)') }
@@ -1789,6 +1870,12 @@ export const register: Register = (on, options) => {
     const bal = /^balance\s+\$?([\d.,]+)(?:\s+\$?([\d.,]+))?$/.exec(arg)
     if (bal) {
       // Purchased first, then promo: the order the console's billing page shows them.
+      const num = (x: string) => Number(x.replace(/[$,\s]/g, ''))
+      const credit0 = num(bal[1]!)
+      const promo0 = bal[2] ? num(bal[2]) : undefined
+      if (Number.isFinite(credit0) && credit0 >= 0 && (promo0 === undefined || (Number.isFinite(promo0) && promo0 >= 0))) {
+        await recordSync($, cfg, credit0, promo0)
+      }
       const okBalance = await setBalance($, cfg, bal[1]!)
       const okPromo = okBalance && bal[2] ? await setPromo($, cfg, bal[2]) : true
       if (!okBalance) return { text: t('잔액을 숫자로 입력하세요. 예: 50.00', 'Enter the balance as a number, e.g. 50.00') }
@@ -1856,6 +1943,7 @@ export const register: Register = (on, options) => {
     const routingNow = await isRouting($, cfg)
     const level = await routeLevelOf($, cfg)
     const mainOnApiNow = await mainOnApi($, cfg)
+    const syncText = syncLine(lang, (await $.store.get('lastSync')) as SyncRecord | undefined)
     return {
       text: [
         t(
@@ -1870,6 +1958,7 @@ export const register: Register = (on, options) => {
           ? [`${t('프로모 남은 금액(추정)', 'promo left (estimate)')}: ${usd(await promoLeft($, cfg, now))}, ${dayText(cfg, daysLeft(cfg, now), lang)}`]
           : []),
         `${t('구매 크레딧 남은 금액(추정)', 'purchased credit left (estimate)')}: ${usd((await creditLeft($, cfg)).left)}`,
+        ...(syncText ? [syncText] : []),
         t(`배치 지출(추정): ${usd(b)} / 즉시 호출(추정): ${usd(a)}`, `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`),
         `${t('키', 'key')}: ${k.hint || t('없음', 'none')} (${keyMessage(lang, k.message)})`,
         planUsageLine(await read($, planUsage), now, lang),
@@ -2383,7 +2472,11 @@ export const register: Register = (on, options) => {
           {!open.credit ? null : editingBalance ? (
             <Box flexDirection="row" gap={1} alignItems="center">
               <Text>{t('구매 크레딧 $', 'Purchased credit $')}</Text>
-              <Input key="balance" label={t('구매 크레딧', 'Purchased credit')} placeholder="50.00" submitLabel={t('저장', 'Save')} autoFocus onSubmit={value => setBalance($, cfg, value)} />
+              <Input key="balance" label={t('구매 크레딧', 'Purchased credit')} placeholder="50.00" submitLabel={t('저장', 'Save')} autoFocus onSubmit={async value => {
+                const n = Number(value.replace(/[$,\s]/g, ''))
+                if (Number.isFinite(n) && n >= 0) await recordSync($, cfg, n)
+                return setBalance($, cfg, value)
+              }} />
               {promoBudget > 0 ? <Text>{t('프로모 $', 'Promo $')}</Text> : null}
               {promoBudget > 0 ? <Input key="promo" label={t('프로모 크레딧', 'Promo credit')} placeholder="80.00" submitLabel={t('저장', 'Save')} onSubmit={value => setPromo($, cfg, value)} /> : null}
               <Button key="balance-cancel" label={t('닫기', 'Close')} onPress={() => toggleBalanceEdit($)} />

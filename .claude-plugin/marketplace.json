@@ -1,5 +1,6 @@
 {
   "name": "techkwon",
   "owner": { "name": "TechKwon" },
+  "description": "Shows Claude subscription usage and routes heavy work to your own API key, with API and promo credit estimates.",
   "plugins": [{ "name": "api-router", "source": "./" }]
 }

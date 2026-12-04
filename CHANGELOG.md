@@ -1,5 +1,12 @@
 # 변경 기록
 
+## 0.3.1
+- MIT 라이선스(`LICENSE`)를 추가하고 `plugin.json`에 `license`·`author`, `marketplace.json`에 설명을 넣었습니다.
+- 오래된 Claude Code와의 호환: `timeoutMs`가 없는 HTTP 호출은 그 값을 무시하고, `$.store.set`이 결과를 돌려주지 않으면 먼저 읽어 보고 세는 방식으로 대신하며, `$.fs.remove`가 없으면 키 파일을 비우고(파일은 직접 삭제하라고 안내), `prompt.submit`이 `consent`를 받지 못하면 기존 안내 문구로 넘어갑니다.
+- README에 실제 과금 안내, API 키 저장 방식(암호화하지 않음), Windows, 업데이트 안내를 넣고 설치 부분에 최신 버전 권장 문구를 더했습니다.
+- `/api-router sync`·`balance` 뒤 상태에 '지난 동기화 이후' 실제 지출과 추정 지출의 차이(drift)를 기록해 보여 줍니다.
+- 아이콘 GIF를 Codex 이미지 생성으로 그린 그림으로 바꿨습니다.
+
 ## 0.3.0
 - `/api-router sync`를 추가했습니다. Claude가 브라우저로 Claude 콘솔 결제 페이지(platform.claude.com/settings/billing)를 열고, 구매 크레딧 잔액과 프로모 크레딧(남은 금액·총액·만료일) 숫자만 읽어 잔액을 맞춥니다. 로그인이 필요하면 직접 로그인하며, 결제 수단·주소·이름 등 다른 내용은 읽거나 저장하지 않습니다.
 - 모델 도구 `api_set_balance`를 추가했습니다(`credit`, `promo`, `promoTotal`, `promoExpires`). 숫자는 0 이상의 유한한 값, 만료일은 읽을 수 있는 날짜여야 하며 잘못된 입력은 아무것도 바꾸지 않고 오류로 돌려줍니다. 구매 크레딧과 프로모 기준값을 지금 시각으로 맞춥니다. API 보내기가 꺼져 있어도 동작합니다.

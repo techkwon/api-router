@@ -4,6 +4,15 @@
 
 A Claude Code mod. It shows your subscription usage (5-hour, weekly, and per-model weekly) in a strip above the chat box and in a dashboard. When your weekly limit is nearly used up, it sends heavy writing work to the **Claude Message Batches API with your own API key** (half price). It also estimates your API credit and promotional credit balances.
 
+> **⚠️ Real charges**
+>
+> Everything this mod sends to the API is **billed to your own API key**. Promotional credit is used first, then purchased credit.
+> Routing level 3 (operator mode) and switching the main conversation to the API can spend **several dollars per hour** of work.
+> Start with **level 2** and keep `delegate` on `ask`.
+> The amounts shown are estimates. Use `/api-router sync` to correct them to the console values.
+
+![api-router dashboard](assets/screenshot-dashboard.png)
+
 ## Installation
 
 Open Claude Code in your terminal and enter this at the prompt.
@@ -13,6 +22,8 @@ Open Claude Code in your terminal and enter this at the prompt.
 ```
 
 Answer `y` to `Add marketplace?` and choose user (the default) as the scope.
+
+The latest Claude Code is recommended (on older versions some features, such as deleting the key and the automatic request for sync, fall back to a substitute behavior).
 
 To install from a shell:
 
@@ -73,9 +84,27 @@ When API routing is on, Claude follows the `api-routing` skill and sends tasks s
 ## Things to know
 
 - **Amounts are estimates.** They are calculated from the token usage in responses and the official unit prices. Re-syncing with the console values from time to time resets the error to zero.
-- **Per-model weekly usage (e.g., Fable)** is read every 5 minutes from the private endpoint used by Claude Code's `/usage` (`api.anthropic.com/api/oauth/usage`). The mod does not see your token; it authenticates through the Claude Code engine's `authorize` feature. Because this endpoint is not in the official documentation, that field falls back to "–" if it changes.
+- **Your API key is stored unencrypted.** It sits as plain text in `~/.claude/api-router/key` (Windows: `%USERPROFILE%\.claude\api-router\key`), so anything running as your user can read it. To delete it, clear it in the key pane (`/api-router key`) or remove the file. Use a **dedicated key** for this mod that you can revoke in the Console.
+- **It uses a private usage endpoint.** Per-model weekly usage (e.g., Fable) is read every 5 minutes from the private endpoint used by Claude Code's `/usage` (`api.anthropic.com/api/oauth/usage`). The mod does not see your token; it authenticates through the Claude Code engine's `authorize` feature. This endpoint is not in the official documentation, so it may change. If it does, the usage cells show "–" and automatic switching falls back to the session's own readings.
 - Please use **your own API key and your own credits**. Credits can only be used by the account owner and cannot be transferred to others (Anthropic credit terms).
 - This is not an official Anthropic product.
+
+## Windows
+
+- The install commands are the same as on macOS and Linux.
+- On Windows the display language may be detected as English. To use Korean, run `/api-router lang ko`.
+- `~` in paths means `%USERPROFILE%`. Example: `%USERPROFILE%\.claude\api-router\key`
+- The `usage endpoint: …` line in the status band shows whether usage reading works.
+- Please report problems on GitHub Issues: https://github.com/techkwon/api-router/issues
+
+## Updating
+
+```
+/plugin marketplace update techkwon
+/plugin update api-router@techkwon
+```
+
+Then start a new session.
 
 ## Development
 
@@ -85,3 +114,5 @@ claude plugin test .
 ```
 
 The icon GIFs (`hooks/icons.ts`) are converted from images drawn with Codex image generation.
+
+License: MIT

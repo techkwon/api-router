@@ -1424,6 +1424,34 @@ test('api_set_balance beats the options and works with only credit', { options: 
   expect(status).toContain('프로모 남은 금액(추정): $56.78, D-16')
 })
 
+test('the second api_set_balance reports actual vs estimated spend since the first (ko and en)', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  // Opus input is $4 per million tokens: 1M input tokens cost $4 per call.
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 1_000_000, output_tokens: 0 } }) } }))
+  const first = JSON.stringify(await callSet($, { credit: 50, promo: 40 }))
+  // No earlier sync: no comparison line yet, in the tool result or in status.
+  expect(first).not.toContain('지난 동기화')
+  expect(first).not.toContain('Since last sync')
+  expect(await runCmd($, 'status')).not.toContain('지난 동기화')
+  // $8 of ask spend the mod sees (2 x $4); the console then shows $10 less (50/40 -> 45/35).
+  await $.command.run({ command: 'api-router', args: 'ask opus ping' } as never)
+  await $.command.run({ command: 'api-router', args: 'ask opus ping' } as never)
+  const second = JSON.stringify(await callSet($, { credit: 45, promo: 35 }))
+  expect(second).toContain('지난 동기화 이후: 실제 ~$10.00 · 추정 ~$8.00 (추정이 20% 적음)')
+  const status = await runCmd($, 'status')
+  expect(status).toContain('지난 동기화 이후: 실제 ~$10.00 · 추정 ~$8.00 (추정이 20% 적음)')
+  await runCmd($, 'lang en')
+  expect(await runCmd($, 'status')).toContain('Since last sync: actual ~$10.00 · estimated ~$8.00 (estimate 20% low)')
+  // A third sync with $4 more estimated spend but only $2 gone on the console: the estimate is high.
+  await runCmd($, 'lang ko')
+  await $.command.run({ command: 'api-router', args: 'ask opus ping' } as never)
+  await runCmd($, 'balance 44 34')
+  expect(await runCmd($, 'status')).toContain('지난 동기화 이후: 실제 ~$2.00 · 추정 ~$4.00 (추정이 100% 많음)')
+})
+
 test('api_set_balance rejects bad input and changes nothing', async ($, on) => {
   mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
   mock.store(on)
