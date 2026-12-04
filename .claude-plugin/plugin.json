@@ -1,0 +1,61 @@
+{
+  "name": "api-router",
+  "version": "0.1.0",
+  "description": "Shows Claude subscription usage (5-hour, weekly, per-model), and routes heavy text work to the Claude API (Message Batches) with your own API key, with API credit and promo credit estimates.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "weeklyThreshold": {
+      "type": "number",
+      "title": "Weekly threshold (%)",
+      "description": "Turn routing on when the 7-day subscription window reaches this percent.",
+      "default": 80
+    },
+    "promoBudget": {
+      "type": "number",
+      "title": "Promo credit (USD)",
+      "description": "Promo API credit granted to the account (USD); 0 hides the promo parts.",
+      "default": 0
+    },
+    "promoExpires": {
+      "type": "string",
+      "title": "Promo expiry (ISO date-time)",
+      "description": "When the promo credit expires.",
+      "default": ""
+    },
+    "keyFile": {
+      "type": "string",
+      "title": "API key file",
+      "description": "File holding the Anthropic API key (one line). Empty means $HOME/.claude/api-router/key.",
+      "default": ""
+    },
+    "creditBalance": {
+      "type": "number",
+      "title": "Credit balance (USD)",
+      "description": "Purchased credit the console's billing page showed (USD); 0 until you set it (dashboard b, or /api-router balance).",
+      "default": 0
+    },
+    "creditAsOf": {
+      "type": "string",
+      "title": "Balance checked at (ISO)",
+      "description": "When that balance was read.",
+      "default": ""
+    },
+    "promoBalance": {
+      "type": "number",
+      "title": "Promo credit on the console (USD)",
+      "description": "The promo credit the console's billing page showed; empty means the full promo budget."
+    },
+    "promoAsOf": {
+      "type": "string",
+      "title": "Promo credit checked at (ISO)",
+      "description": "When that promo figure was read. Batches finished after it come off it.",
+      "default": ""
+    },
+    "promoGranted": {
+      "type": "string",
+      "title": "Promo credit granted at (ISO)",
+      "description": "When the promo credit was granted; used for the promo time gauge.",
+      "default": ""
+    }
+  }
+}

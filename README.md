@@ -1,0 +1,58 @@
+# api-router
+
+Claude Code 모드(mod)입니다. 구독 사용량(5시간·주간·모델별 주간)을 채팅창 위 띠와 대시보드에 보여 주고, 주간 한도가 차 가면 무거운 글 작업을 **내 API 키로 Claude Message Batches API**(반값)에 보냅니다. API 크레딧과 프로모션 크레딧 잔액도 추정해 보여 줍니다.
+
+## 설치
+
+터미널에서 Claude Code를 열고 프롬프트에 입력합니다.
+
+```
+/plugin install api-router --marketplace techkwon/api-router
+```
+
+`Add marketplace?`에 `y`, 범위는 user(기본)를 고릅니다.
+
+셸에서 설치할 때:
+
+```bash
+claude plugin install api-router --marketplace techkwon/api-router
+```
+
+데스크톱 앱에서는 프롬프트 옆 **+** → Plugins → Add marketplace에 `techkwon/api-router` → Add plugin.
+
+## 처음 설정
+
+1. **API 키:** `/api-router key`로 입력 칸을 열어 Claude Console에서 만든 키를 붙여 넣습니다. 키는 `~/.claude/api-router/key` 파일에만 저장되고 대화에는 남지 않습니다.
+2. **잔액:** 콘솔 결제 페이지(platform.claude.com/settings/billing)에 보이는 값을 넣습니다.
+   - `/api-router balance <구매 크레딧> [프로모 크레딧]` 예: `/api-router balance 50.00 80.00`
+   - 또는 대시보드에서 `b`(콘솔 값 맞추기)
+3. **프로모션 크레딧이 있으면** `/plugin configure api-router@techkwon`에서 `promoBudget`(지급액), `promoGranted`·`promoExpires`(지급일·만료일)를 넣습니다. 0이면 프로모 부분은 숨겨집니다.
+
+## 사용법
+
+| 명령 | 하는 일 |
+|---|---|
+| `/api-router` | 대시보드 열기 |
+| `/api-router status` | 사용량·잔액 요약 |
+| `/api-router on` / `off` / `auto` | API 보내기 켜기·끄기·자동(주간 기준 % 이상이면 켜짐) |
+| `/api-router ask [opus\|sonnet\|haiku\|fable] <질문>` | 모델 없이 바로 API 호출 (구독을 다 써도 동작) |
+| `/api-router batch [모델] <질문>` | 배치 1건 보내기 (프로모 크레딧 먼저 사용) |
+| `/api-router result <배치 번호>` | 배치 결과 받기 |
+
+API 보내기가 켜져 있으면 Claude가 `api-routing` 스킬에 따라 대량 문항 생성·요약·번역 같은 일을 배치 도구로 보냅니다. 꺼져 있으면 모델의 배치 도구는 아무것도 보내지 않습니다.
+
+## 알아 둘 점
+
+- **금액은 추정치입니다.** 응답의 토큰 사용량과 공식 단가로 계산합니다. 가끔 콘솔 값으로 다시 맞추면 오차가 0으로 돌아갑니다.
+- **모델별 주간 사용량(예: Fable)** 은 Claude Code의 `/usage`가 쓰는 비공개 주소(`api.anthropic.com/api/oauth/usage`)에서 5분마다 읽습니다. 모드는 토큰을 보지 않고 Claude Code 엔진의 `authorize` 기능으로 인증합니다. 공식 문서에 없는 주소라 바뀌면 그 칸은 "–"로 돌아갑니다.
+- 각자 **자기 API 키와 자기 크레딧**으로 쓰세요. 크레딧은 계정 주인만 쓸 수 있고 남에게 넘길 수 없습니다(Anthropic 크레딧 약관).
+- Anthropic의 공식 제품이 아닙니다.
+
+## 개발
+
+```bash
+claude plugin validate .
+claude plugin test .
+```
+
+아이콘 GIF(`hooks/icons.ts`)는 Codex 이미지 생성으로 그린 그림을 변환한 것입니다.

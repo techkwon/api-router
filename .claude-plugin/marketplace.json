@@ -1,0 +1,5 @@
+{
+  "name": "techkwon",
+  "owner": { "name": "TechKwon" },
+  "plugins": [{ "name": "api-router", "source": "./" }]
+}

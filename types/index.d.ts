@@ -1,0 +1,50 @@
+export type Weekly = { percentUsed: number; resetsAt?: string } | null
+
+export type RouteMode = 'auto' | 'on' | 'off'
+
+export type KeyStatus = { state: 'none' | 'saved' | 'ok' | 'error'; hint: string; message: string }
+
+/** What the key field holds as the person types: nothing yet, not a key, too short, or well formed. */
+export type KeyCheck = 'empty' | 'bad' | 'short' | 'ok'
+
+/** Which face the key pane shows: by key status, the entry field again, or the delete question. */
+export type KeyView = 'auto' | 'edit' | 'confirm'
+
+/** What the band above the prompt can show; each can be turned off from the dashboard. */
+export type BandItem = 'status' | 'weekly' | 'fivehour' | 'fable' | 'credit' | 'promo' | 'routing' | 'switch' | 'key' | 'dash'
+
+/** The console credit balance the person last read off, and the tracked spend at that moment. */
+export type Balance = { amount: number; at: number; spentAt: number; src?: string }
+/** The promo credit the person last read off the console, and the batch spend at that moment. */
+export type PromoBase = { amount: number; at: number; batchAt: number; src?: string }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'api-router': {
+      weekly: Weekly
+      mode: RouteMode
+      batchSpent: number
+      askSpent: number
+      daily: Record<string, number>
+      keyStatus: KeyStatus
+      keyCheck: KeyCheck
+      keyView: KeyView
+      /** Finished batches counted into the ledger. */
+      batchCount: number
+      /** Weekly threshold set from the dashboard; null uses the plugin option. */
+      thresholdOverride: number | null
+      /** When auto routing last turned on (ms), 0 if it has not this session. */
+      routedAt: number
+      /** Every rate-limit window by kind (five_hour, seven_day, a Fable window...). */
+      limits: Record<string, { percentUsed: number; resetsAt?: string }>
+      /** Console credit balance baseline; remaining = amount - (spent since). */
+      balance: Balance
+      /** Console promo credit baseline; remaining = amount - (batch spend since). */
+      promoBase: PromoBase
+      /** Which band items are turned off (absent: shown). */
+      bandHidden: Partial<Record<BandItem, boolean>>
+      /** Whether the dashboard's balance field is open. */
+      balanceEdit: boolean
+    }
+  }
+}
