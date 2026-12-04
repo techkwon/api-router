@@ -1260,7 +1260,8 @@ export const register: Register = (on, options) => {
       text:
         `API routing is ON${w ? ` (weekly subscription usage ${w.percentUsed}%)` : ''}. ` +
         'Follow the api-routing skill: send heavy, self-contained text work (bulk summaries, many questions or items, long drafts that need no tools or files) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. ' +
-        'Keep work that needs tools, files or this conversation here. Use mcp__api-router__api_ask only when the person needs the answer right away.',
+        'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line (e.g. "이 작업을 api-worker(API 키)로 넘길까요?"); on a no, do it here. ' +
+        'Keep back-and-forth and work that needs this conversation or other tools here. Use mcp__api-router__api_ask only when the person needs the answer right away.',
     }
     return { ...r, sections: [...r.sections, section] }
   })

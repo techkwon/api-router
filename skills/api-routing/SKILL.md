@@ -19,10 +19,19 @@ The api-router mod gives three tools that call the Claude API with the person's 
 
 Split the work into items with stable ids, put every fact the model needs into each prompt (the API model sees nothing of this session), and keep the shared instructions in `system`.
 
+## Hand tool work to api-worker (ask first)
+
+While routing is ON, hand as much tool work as you can to the `api-router:api-worker` subagent, whose every step runs on the API key instead of the subscription. It has Read, Write, Edit and Bash (Sonnet 5.5).
+
+- Good fits: work that reads or edits files and runs commands but can be done from a written brief, such as tidying or summarizing a folder, repetitive edits across files, running tests and finding why they fail, generating files from a template.
+- **Ask the person first, once per task**, in one short line naming the task and that it runs on the API key, e.g. "이 작업을 api-worker(API 키)로 넘길까요?". Hand it over only on a yes; on a no, do it here and do not ask again for that task.
+- Write a self-contained brief: absolute paths, what to change, what done looks like. The subagent sees nothing of this conversation.
+- Check what it reports (read the changed files or run the check) before telling the person it is done.
+
 ## Keep in the session
 
-- Anything that reads or edits files, runs commands, browses, or uses other tools.
-- Short answers and back-and-forth with the person.
+- Back-and-forth with the person, short answers, decisions.
+- Tool work that needs this conversation's context, other tools (browser, MCP connectors), or that the person declined to hand over.
 - Work that depends on context you could not paste in full.
 
 ## After sending
