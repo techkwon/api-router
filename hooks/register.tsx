@@ -1485,6 +1485,7 @@ async function toggleDashSection($: EngineInterface, id: DashSection) {
 }
 
 async function toggleBandItem($: EngineInterface, id: BandItem) {
+  if (id === 'dash') return
   const cur = await read($, bandHidden)
   const next = { ...cur, [id]: !cur[id] }
   await $.store.set('bandHidden', next)
@@ -1625,7 +1626,10 @@ export const register: Register = (on, options) => {
     const seed = stands(storedBalance, freshBalance) ? storedBalance : freshBalance
     if (seed !== storedBalance) await $.store.set('balance', seed)
     await update($, balance, () => seed)
-    const hidden = ((await $.store.get('bandHidden')) ?? {}) as Partial<Record<BandItem, boolean>>
+    const stored = ((await $.store.get('bandHidden')) ?? {}) as Partial<Record<BandItem, boolean>>
+    // Migrate: the dashboard button is always on, so an old list that switched it off (or kept it) loses that entry.
+    const { dash: _dash, ...hidden } = stored
+    if ('dash' in stored) await $.store.set('bandHidden', hidden)
     await update($, bandHidden, () => hidden)
     const lv = Number(await $.store.get('routeLevel'))
     if (lv === 1 || lv === 2 || lv === 3) await update($, levelAtom, () => lv)
@@ -2153,7 +2157,8 @@ export const register: Register = (on, options) => {
     const creditText = `💳 ~${usd(credit.left)}`
     const switchLabel = `${routing ? '🟢 API ON' : '⚪ API OFF'}${m === 'auto' ? '' : ' ✋'}`
     const hiddenItems = await read($, bandHidden)
-    const shown = (id: BandItem) => hiddenItems[id] !== true
+    // The dashboard button can never be hidden: a stored list that omits it or says false/true for it is ignored.
+    const shown = (id: BandItem) => id === 'dash' || hiddenItems[id] !== true
     // On the desktop a band item leads with its Codex-drawn GIF icon, else its emoji.
     const Svg = e.surface !== 'terminal' ? $.ui.resolve(e).Svg : undefined
     const icon = (name: IconName, emoji: string) =>
@@ -2198,8 +2203,8 @@ export const register: Register = (on, options) => {
     // Worth after the controls: the mode's first three figures, the rest of the figures,
     // then the routing chip.
     const worth: BandItem[] = [...figs.slice(0, 3), ...figs.slice(3), 'routing']
-    // The switch, the dashboard button and the key button stay whenever they are switched on,
-    // however narrow the row: the worker chip and the figures take what is left.
+    // The switch and the key button stay whenever they are switched on, and the dashboard button
+    // always stays, however narrow the row: the worker chip and the figures take what is left.
     const on_ = new Set<BandItem>()
     for (const id of ['switch', 'dash', 'key'] as const) {
       if (!shown(id)) continue
@@ -2493,6 +2498,8 @@ export const register: Register = (on, options) => {
     const labelW = 10
     const spendTotal = spent + asked
     const instantPct = spendTotal > 0 ? Math.round((asked / spendTotal) * 100) : 0
+    // With nothing spent both read 0%: the bar is drawn empty at the same width, so the card never jumps.
+    const batchPct = spendTotal > 0 ? 100 - instantPct : 0
     const keyColor = k.state === 'ok' ? 'success' : k.state === 'error' ? 'error' : k.state === 'saved' ? 'suggestion' : 'warning'
     const step = k.state === 'none' ? 1 : k.hint ? 3 : 2
     const stepMark = (n: number) => (n < step ? '✓' : n === step ? '▶' : '·')
@@ -2757,12 +2764,10 @@ export const register: Register = (on, options) => {
               {t('아낀 돈', 'Saved')} <Text weight="bold">{`~${usd(spent)}`}</Text>
             </Text>
           </Box>
-          {spendTotal > 0 ? (
-            <Box flexDirection="row" gap={1} alignItems="center">
-              {gauge2(Box, asked, spent, barMax, SKY, MINT)}
-              <Text color="inactive">{t(`즉시 ${instantPct}% · 배치 ${100 - instantPct}%`, `Instant ${instantPct}% · Batch ${100 - instantPct}%`)}</Text>
-            </Box>
-          ) : null}
+          <Box flexDirection="row" gap={1} alignItems="center">
+            {gauge2(Box, asked, spent, barMax, SKY, MINT)}
+            <Text color="inactive">{t(`즉시 ${instantPct}% · 배치 ${batchPct}%`, `Instant ${instantPct}% · Batch ${batchPct}%`)}</Text>
+          </Box>
           <Text color="inactive">{t('아낀 돈 = 배치를 정가 대비 반값으로 보낸 만큼 · 모두 추정, 실제 청구는 콘솔 기준', 'Saved = half price on batch vs list price · all estimates; the Console is the source of truth')}</Text>
         </Box>
 
@@ -2831,7 +2836,7 @@ export const register: Register = (on, options) => {
           {head('dashboard', '🧩', t('채팅창 위 띠에 보일 항목', 'Items shown in the band above the chat'))}
           <Text color="inactive">{t('띠에 보이는 순서예요 · 누르면 켜고 꺼요 · API ON이면 돈, OFF면 사용량이 앞에 와요 · 폭이 좁으면 덜 중요한 것부터 빠져요', 'This is the band order · press to turn an item on or off · money leads when API is ON, usage when OFF · when narrow, the least important drop first')}</Text>
           <Box flexDirection="row" gap={1} flexWrap="wrap">
-            {bandOrder(routing).map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
+            {bandOrder(routing).filter(id => id !== 'dash').map(id => BAND_ITEMS.find(x => x.id === id)!).map(item =>
               bandOff[item.id] ? (
                 <Button key={`band-${item.id}`} label={`○ ${lang === 'en' ? BAND_LABEL_EN[item.id] : item.label}`} dimColor onPress={() => toggleBandItem($, item.id)} />
               ) : (
@@ -2839,6 +2844,7 @@ export const register: Register = (on, options) => {
               ),
             )}
           </Box>
+          <Text color="inactive">{t('📊 대시보드 버튼은 항상 켜져 있어요 (끌 수 없어요)', '📊 The dashboard button is always on (it cannot be turned off)')}</Text>
         </Box>
 
         {needKey ? null : (

@@ -315,11 +315,13 @@ test('the dashboard chooses which items the band shows', async ($, on) => {
   expect(await b.find({ type: 'Button', key: 'band-switch' })).toBeDefined()
   expect(await b.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
   await b.unmount()
+  // The dashboard button has no toggle: it is always on.
+  expect(await dash.find({ type: 'Button', key: 'band-dash' })).toBeUndefined()
+  expect(await dash.find({ type: 'Text', text: /대시보드 버튼은 항상 켜져 있어요/ })).toBeDefined()
   await dash.press({ key: 'band-switch' })
-  await dash.press({ key: 'band-dash' })
   b = await band()
   expect(await b.find({ type: 'Button', key: 'band-switch' })).toBeUndefined()
-  expect(await b.find({ type: 'Button', key: 'band-dash' })).toBeUndefined()
+  expect(await b.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
   expect(await b.find({ type: 'Button', key: 'band-key' })).toBeDefined()
   await b.unmount()
   await dash.press({ key: 'band-switch' })
@@ -1594,4 +1596,55 @@ test('instant calls are counted per ask and per api-worker run, not per step', {
   } as never)
   expect(await drawnText(dash)).toContain('즉시 호출 3회')
   await dash.unmount()
+})
+
+test('the routing summary draws its bar and legend at zero spend, in ko and en', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const card = async (lang: string) => {
+    await $.command.run({ command: 'api-router', args: `lang ${lang}` } as never)
+    const dash = await $.ui.mount({
+      plugin: 'api-router', surface: 'desktop', component: 'Pane',
+      props: { title: 'API', isFocused: true, bodyColumns: 90, placement: 'dock' },
+      requestId: 'api-router',
+    } as never)
+    await dash.press({ key: 'sec-route' })
+    const drawn = JSON.stringify(await dash.drawn())
+    await dash.unmount()
+    return drawn
+  }
+  const ko = await card('ko')
+  expect(ko).toContain('즉시 0% · 배치 0%')
+  const en = await card('en')
+  expect(en).toContain('Instant 0% · Batch 0%')
+})
+
+for (const stored of [{ credit: true }, { dash: false }, { dash: true, credit: true }]) {
+  test(`a stored band list ${JSON.stringify(stored)} still shows the dashboard button`, async ($, on) => {
+    mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+    mock.store(on, { bandHidden: stored })
+    mock.env(on, { HOME: '/home/test' })
+    const h = on as never as (n: string, f: () => unknown) => void
+    h('session.usage', () => ({ value: { rateLimits: undefined } }))
+    for (const name of ['agent.register', 'command.register', 'tool.register']) h(name, () => ({ value: undefined }))
+    h('session.start', () => ({ cwd: '/work' }))
+    await ($ as unknown as { session: { start: (x: never) => Promise<unknown> } }).session.start({ cwd: '/work', surface: 'desktop', isInteractive: true } as never)
+    for (const surface of ['terminal', 'desktop'] as const) {
+      const b = await $.ui.mount({ plugin: 'api-router', surface, component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns: 40 } } as never)
+      expect(await b.find({ type: 'Button', key: 'band-dash' })).toBeDefined()
+      await b.unmount()
+    }
+  })
+}
+
+test('desktop at a narrow width keeps the switch, key and dashboard button', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on, { bandHidden: { dash: true } })
+  mock.env(on, { HOME: '/home/test' })
+  for (const bodyColumns of [20, 30, 40]) {
+    const b = await $.ui.mount({ plugin: 'api-router', surface: 'desktop', component: 'AbovePrompt', props: { hasSurvey: false, bodyColumns } } as never)
+    for (const key of ['band-switch', 'band-key', 'band-dash']) expect(await b.find({ type: 'Button', key })).toBeDefined()
+    await b.unmount()
+  }
 })
