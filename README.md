@@ -38,6 +38,7 @@ claude plugin install api-router --marketplace techkwon/api-router
 | `/api-router ask [opus\|sonnet\|haiku\|fable] <질문>` | 모델 없이 바로 API 호출 (구독을 다 써도 동작) |
 | `/api-router batch [모델] <질문>` | 배치 1건 보내기 (프로모 크레딧 먼저 사용) |
 | `/api-router result <배치 번호>` | 배치 결과 받기 |
+| `/api-router delegate ask` / `auto` / `off` | API ON일 때 파일·명령 작업을 api-worker에 넘기는 방식: 먼저 묻기 / 묻지 않고 넘기기 / 안 넘기기 (대시보드 q·w·e) |
 | `/api-router main on` / `off` / `auto` | 이 세션의 메인 대화를 API 키로 보내기 / 구독만 쓰기 / 자동(한도 100%가 되면 API, 초기화되면 구독) |
 
 ### 구독 한도를 다 썼을 때 자동 전환

@@ -47,6 +47,8 @@ declare module 'claude-code' {
       balanceEdit: boolean
       /** This session's main-conversation route: auto (API once the plan is used up), on, off. */
       mainRoute: 'auto' | 'on' | 'off'
+      /** Override of the delegate option (ask, auto, off); null uses the option. */
+      delegate: 'ask' | 'auto' | 'off' | null
     }
   }
 }

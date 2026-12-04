@@ -56,6 +56,12 @@
       "title": "Promo credit granted at (ISO)",
       "description": "When the promo credit was granted; used for the promo time gauge.",
       "default": ""
+    },
+    "delegate": {
+      "type": "string",
+      "title": "Hand tool work to api-worker",
+      "description": "While API routing is ON: ask (ask once per task first), auto (hand over without asking), off (never). The dashboard or /api-router delegate overrides it.",
+      "default": "ask"
     }
   }
 }

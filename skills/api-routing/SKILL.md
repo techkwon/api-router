@@ -24,7 +24,10 @@ Split the work into items with stable ids, put every fact the model needs into e
 While routing is ON, hand as much tool work as you can to the `api-router:api-worker` subagent, whose every step runs on the API key instead of the subscription. It has Read, Write, Edit and Bash (Sonnet 5.5).
 
 - Good fits: work that reads or edits files and runs commands but can be done from a written brief, such as tidying or summarizing a folder, repetitive edits across files, running tests and finding why they fail, generating files from a template.
-- **Ask the person first, once per task**, in one short line naming the task and that it runs on the API key, e.g. "이 작업을 api-worker(API 키)로 넘길까요?". Hand it over only on a yes; on a no, do it here and do not ask again for that task.
+- Whether to ask first is the person's setting, stated in the system prompt's API routing note (`/api-router delegate ask|auto|off`, or the dashboard's q/w/e):
+  - `ask` (default): **ask once per task** in one short line naming the task and that it runs on the API key, e.g. "이 작업을 api-worker(API 키)로 넘길까요?". Hand it over only on a yes; on a no, do it here and do not ask again for that task.
+  - `auto`: the person said yes in advance. Hand it over without asking and say in one line what you handed over.
+  - `off`: do tool work here; use api-worker only when the person asks for it.
 - Write a self-contained brief: absolute paths, what to change, what done looks like. The subagent sees nothing of this conversation.
 - Check what it reports (read the changed files or run the check) before telling the person it is done.
 

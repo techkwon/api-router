@@ -242,7 +242,9 @@ type Cfg = {
   promoBalance: number
   promoAsOf: string
   promoGranted: string
+  delegate: Delegate
 }
+type Delegate = 'ask' | 'auto' | 'off'
 type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 
 async function keyPath($: EngineInterface, cfg: Cfg) {
@@ -705,6 +707,25 @@ async function mainOnApi($: EngineInterface, cfg: Cfg) {
   return (await read($, mode)) !== 'off' && (await planUsedUp($))
 }
 
+
+/** How tool work goes to api-worker while routing is ON: ask first, hand over, or never.
+ *  The dashboard or `/api-router delegate` overrides the option for every session. */
+const delegateAtom = atom({ plugin: 'api-router', key: 'delegate' } as const, null as Delegate | null)
+async function delegateOf($: EngineInterface, cfg: Cfg): Promise<Delegate> {
+  return (await read($, delegateAtom)) ?? cfg.delegate
+}
+async function setDelegate($: EngineInterface, d: Delegate) {
+  await $.store.set('delegate', d)
+  await update($, delegateAtom, () => d)
+}
+const DELEGATE_LABEL: Record<Delegate, string> = { ask: '묻고 넘기기', auto: '바로 넘기기', off: '안 넘기기' }
+const delegateRule = (d: Delegate) =>
+  d === 'off'
+    ? 'Do tool work (files, commands) here; do not hand it to api-worker unless the person asks for it. '
+    : d === 'auto'
+      ? 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key; the person has said yes to this in advance, so do not ask. Say in one line what you handed over. '
+      : 'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line (e.g. "이 작업을 api-worker(API 키)로 넘길까요?"); on a no, do it here. '
+
 async function takeWeekly($: EngineInterface, cfg: Cfg, list: readonly Limit[]) {
   const all: Record<string, { percentUsed: number; resetsAt?: string }> = { ...(await read($, limits)) }
   for (const l of list) all[l.kind] = { percentUsed: l.percentUsed, resetsAt: l.resetsAt }
@@ -966,6 +987,7 @@ export const register: Register = (on, options) => {
     promoBalance: Number.isFinite(Number(options.promoBalance)) ? Number(options.promoBalance) : Number.NaN,
     promoAsOf: String(options.promoAsOf ?? ''),
     promoGranted: String(options.promoGranted ?? ''),
+    delegate: (['ask', 'auto', 'off'] as const).find(x => x === options.delegate) ?? 'ask',
   }
   const { promoBudget } = cfg
 
@@ -993,6 +1015,8 @@ export const register: Register = (on, options) => {
     await update($, balance, () => seed)
     const hidden = ((await $.store.get('bandHidden')) ?? {}) as Partial<Record<BandItem, boolean>>
     await update($, bandHidden, () => hidden)
+    const dg = (await $.store.get('delegate')) as Delegate | undefined
+    if (dg === 'ask' || dg === 'auto' || dg === 'off') await update($, delegateAtom, () => dg)
     const saved = (await $.store.get('mode')) as RouteMode | undefined
     if (saved === 'on' || saved === 'off' || saved === 'auto') await update($, mode, () => saved)
     await loadKeyStatus($, cfg)
@@ -1016,8 +1040,8 @@ export const register: Register = (on, options) => {
 
     await $.command.register({
       name: 'api-router',
-      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, key, status, on, off, auto, balance <purchased> [promo]',
-      argumentHint: '[ask|batch [model] <prompt> | result <id> | status | on | off | auto | key | balance <purchased> [promo]]',
+      description: 'API router: dashboard, or ask|batch [opus|sonnet|haiku|fable] <prompt>, result <batch id>, main on|off|auto, delegate ask|auto|off, key, status, on, off, auto, balance <purchased> [promo]',
+      argumentHint: '[ask|batch [model] <prompt> | result <id> | delegate ask|auto|off | status | on | off | auto | key | balance <purchased> [promo]]',
     })
 
     await $.tool.register({
@@ -1212,6 +1236,12 @@ export const register: Register = (on, options) => {
       await setBalance($, cfg, bal[1]!)
       if (bal[2]) await setPromo($, cfg, bal[2])
     }
+    const dArg = /^delegate\s+(ask|auto|off)$/.exec(arg)
+    if (dArg) {
+      const d = dArg[1] as Delegate
+      await setDelegate($, d)
+      return { text: `api-worker 위임: ${DELEGATE_LABEL[d]} (API ON일 때만 적용, 모든 세션)` }
+    }
     const mainArg = /^main\s+(on|off|auto)$/.exec(arg)
     if (mainArg) {
       const r = mainArg[1] as 'on' | 'off' | 'auto'
@@ -1245,6 +1275,7 @@ export const register: Register = (on, options) => {
         `purchased credit left (estimate): ${usd((await creditLeft($, cfg)).left)}`,
         `batch spent (est.): ${usd(b)} / immediate calls (est.): ${usd(a)}`,
         `key: ${k.hint || 'none'} (${k.message})`,
+        `delegate to api-worker: ${await delegateOf($, cfg)} (applies while routing is ON)`,
         `main conversation: ${await read($, mainRoute)} (now on ${(await mainOnApi($, cfg)) ? 'the API key' : 'the subscription'})`,
       ].join('\n'),
     }
@@ -1260,7 +1291,7 @@ export const register: Register = (on, options) => {
       text:
         `API routing is ON${w ? ` (weekly subscription usage ${w.percentUsed}%)` : ''}. ` +
         'Follow the api-routing skill: send heavy, self-contained text work (bulk summaries, many questions or items, long drafts that need no tools or files) through mcp__api-router__api_batch_submit and fetch it with mcp__api-router__api_batch_result. ' +
-        'Hand as much tool work (files, commands) as you can to the api-router:api-worker subagent, which runs on the API key, but ask the person first, once per task, in one short line (e.g. "이 작업을 api-worker(API 키)로 넘길까요?"); on a no, do it here. ' +
+        delegateRule(await delegateOf($, cfg)) +
         'Keep back-and-forth and work that needs this conversation or other tools here. Use mcp__api-router__api_ask only when the person needs the answer right away.',
     }
     return { ...r, sections: [...r.sections, section] }
@@ -1529,6 +1560,7 @@ export const register: Register = (on, options) => {
     const G = Math.max(12, Math.min(60, cols - 10))
     const w = await read($, weekly)
     const m = await read($, mode)
+    const dg = await delegateOf($, cfg)
     const threshold = await thresholdOf($, cfg)
     const routing = await isRouting($, cfg)
     const spent = await read($, batchSpent)
@@ -1765,6 +1797,16 @@ export const register: Register = (on, options) => {
           </Box>
           <Text color="inactive">{m === 'auto' ? '🤖 자동 모드 · 스위치를 누르면 손으로 고정돼요' : '✋ 손으로 고정됨 · 자동으로 돌아가려면 1'}</Text>
           <Text color={m === 'auto' ? 'claude' : 'inactive'}>{`🤖 자동 모드 기준: 주간 남은 양이 ${100 - threshold}% 이하(사용 ${threshold}% 이상)가 되면 무거운 글 작업을 API(배치, 반값)로 보내요.`}</Text>
+          <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
+            <Text>🤝 ON일 때 파일·명령 작업을 api-worker(API 키)로</Text>
+            {(['ask', 'auto', 'off'] as const).map((d, i) =>
+              dg === d ? (
+                <Button key={`delegate-${d}`} label={`✓ ${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} variant="primary" onPress={() => setDelegate($, d)} />
+              ) : (
+                <Button key={`delegate-${d}`} label={`${DELEGATE_LABEL[d]} (${'qwe'[i]})`} hotkey={'qwe'[i]!} dimColor onPress={() => setDelegate($, d)} />
+              ),
+            )}
+          </Box>
         </Box>
 
         {routing ? [creditCard, ...(promoBudget > 0 ? [promoCard] : []), usageCard] : [usageCard, creditCard]}

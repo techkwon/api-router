@@ -429,3 +429,19 @@ test('a baseline saved from empty options gives way once the options are filled 
   expect(text).toContain('promo left (estimate): $80.00')
   expect(text).toContain('purchased credit left (estimate): $50.00')
 })
+
+test('delegate setting changes the routing note and survives as the override', async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
+  mock.store(on)
+  on('prompt.compose', () => ({ sections: [] }))
+  await $.command.run({ command: 'api-router', args: 'on' } as never)
+  const facts = { model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: ['Agent'], outputStyle: null, traits: [] } as never
+  await $.command.run({ command: 'api-router', args: 'delegate auto' } as never)
+  let sections = (await $.prompt.compose(facts)).sections.map(x => x.text).join('\n')
+  expect(sections).toContain('do not ask')
+  await $.command.run({ command: 'api-router', args: 'delegate off' } as never)
+  sections = (await $.prompt.compose(facts)).sections.map(x => x.text).join('\n')
+  expect(sections).toContain('do not hand it to api-worker')
+  const r = await $.command.run({ command: 'api-router', args: 'status' } as never)
+  expect(JSON.stringify(r)).toContain('delegate to api-worker: off')
+})
