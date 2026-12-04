@@ -44,7 +44,8 @@ claude plugin install api-router --marketplace techkwon/api-router
 
 - **메인 대화:** 5시간 또는 주간 한도가 100%가 되면, 모드가 대화의 각 단계를 내 API 키로 Claude API에 보내고 답을 대신 돌려줍니다. 초기화되면 다음 단계부터 구독으로 돌아옵니다. API ON/OFF 스위치가 OFF면 전환하지 않습니다. 터미널에서는 `API_ROUTER_MAIN=on claude`로 처음부터 API로 시작할 수 있습니다.
 - **`api-router:api-worker` 서브에이전트:** 언제나 API 키(Sonnet)로 도는 서브에이전트입니다. 파일 읽기·쓰기·수정과 셸 명령을 쓸 수 있습니다.
-- API로 도는 동안은 간소판입니다. 도구는 Read·Write·Edit·Bash 네 가지이고, Claude Code 원래 시스템 지시문 대신 모드의 짧은 지시문을 씁니다. 단계마다 대화 전체를 정가로 보내므로(캐시 사용) 긴 대화일수록 비쌉니다.
+- 메인 대화는 API로 갈 때도 Claude Code가 만든 원래 시스템 지시문을 그대로 쓰고, 적응형 생각을 켭니다. 도구는 Read·Write·Edit·Bash·Agent·WebFetch·WebSearch·Skill·TodoWrite입니다(MCP 커넥터 도구는 입력 형식을 알 수 없어 빠짐). api-worker는 Read·Write·Edit·Bash만 씁니다.
+- 답은 한 번에 나타나고(글자 단위로 흐르지 않음), 단계마다 대화 전체를 정가로 보내므로(캐시 사용) 긴 대화일수록 비쌉니다.
 
 API 보내기가 켜져 있으면 Claude가 `api-routing` 스킬에 따라 대량 문항 생성·요약·번역 같은 일을 배치 도구로 보냅니다. 꺼져 있으면 모델의 배치 도구는 아무것도 보내지 않습니다.
 

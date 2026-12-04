@@ -1,5 +1,5 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, TurnUsage } from 'claude-code'
+import type { EngineInterface, Register, TurnStepResult, TurnUsage } from 'claude-code'
 
 import type { BandItem, Balance, PromoBase, KeyCheck, KeyStatus, KeyView, RouteMode, Weekly } from '../types'
 import { ICONS, type IconName, gifSvg } from './icons'
@@ -520,18 +520,28 @@ const WORKER_TOOLS = [
 const KEEP_BLOCKS = new Set(['text', 'image', 'document', 'tool_use', 'tool_result'])
 
 /** The agent's conversation as the API takes it: known blocks only, the last one marked for the cache. */
+const bare = (b: unknown) => {
+  const { cache_control: _c, ...rest } = b as Record<string, unknown>
+  return rest
+}
+/** A tool result's inner blocks, text and images only (no tool references or cache marks). */
+const cleanResult = (b: Record<string, unknown>) => {
+  if (b.type !== 'tool_result' || !Array.isArray(b.content)) return b
+  const inner = (b.content as unknown[]).filter(x => ['text', 'image'].includes(String((x as { type?: unknown }).type))).map(bare)
+  return { ...b, content: inner.length ? inner : [{ type: 'text', text: '(omitted)' }] }
+}
 function workerMessages(msgs: readonly { role: string; content: readonly unknown[] }[]) {
-  const out = msgs
-    .map(m => ({
-      role: m.role,
-      content: m.content
-        .filter(b => KEEP_BLOCKS.has(String((b as { type?: unknown }).type)))
-        .map(b => {
-          const { cache_control: _c, ...rest } = b as Record<string, unknown>
-          return rest
-        }),
-    }))
-    .filter(m => m.content.length > 0)
+  const out: { role: string; content: Record<string, unknown>[] }[] = []
+  for (const m of msgs) {
+    const content = m.content
+      .filter(b => KEEP_BLOCKS.has(String((b as { type?: unknown }).type)))
+      .map(b => cleanResult(bare(b)))
+    if (!content.length) continue
+    // One message per role run, so a reply the engine stored in parts reads as one again.
+    const prev = out[out.length - 1]
+    if (prev && prev.role === m.role) prev.content.push(...content)
+    else out.push({ role: m.role, content })
+  }
   const last = out[out.length - 1]
   if (last) {
     const i = last.content.length - 1
@@ -554,12 +564,107 @@ async function isWorker($: EngineInterface, agentId: string) {
 }
 
 
+
+// ── Fidelity for main on the API: the real system prompt, more tools, thinking ──
+// The engine hands a mod the system prompt it composes (prompt.compose) and the tool names,
+// but not built-in tools' input schemas: those below are written from this build's tool types.
+const obj = (properties: Record<string, unknown>, required: string[]) => ({ type: 'object', properties, required })
+const str = (description: string) => ({ type: 'string', description })
+const BUILTIN_SCHEMAS: Record<string, { description: string; input_schema: Record<string, unknown> }> = {
+  Agent: {
+    description: 'Launch a subagent for a self-contained task; it reports back. api-router:api-worker runs on the API key.',
+    input_schema: obj(
+      {
+        description: str('A short (3-5 word) description of the task'),
+        prompt: str('The task for the agent to perform'),
+        subagent_type: str('The type of agent (e.g. general-purpose, Explore, api-router:api-worker)'),
+        model: { type: 'string', enum: ['sonnet', 'opus', 'haiku', 'fable'] },
+        run_in_background: { type: 'boolean' },
+      },
+      ['description', 'prompt'],
+    ),
+  },
+  WebFetch: {
+    description: 'Fetch a URL and answer a prompt about its content.',
+    input_schema: obj({ url: str('The URL to fetch'), prompt: str('What to extract'), offset: { type: 'number' } }, ['url', 'prompt']),
+  },
+  WebSearch: {
+    description: 'Search the web.',
+    input_schema: obj(
+      {
+        query: str('The search query'),
+        mode: { type: 'string', enum: ['standard', 'extended'], description: 'standard by default' },
+        allowed_domains: { type: 'array', items: { type: 'string' } },
+        blocked_domains: { type: 'array', items: { type: 'string' } },
+      },
+      ['query', 'mode'],
+    ),
+  },
+  Skill: {
+    description: 'Invoke a skill from the available-skills list by its exact name.',
+    input_schema: obj({ skill: str('Exact skill name'), args: str('Optional arguments') }, ['skill']),
+  },
+  TodoWrite: {
+    description: 'Write the todo list.',
+    input_schema: obj(
+      {
+        todos: {
+          type: 'array',
+          items: obj(
+            { content: { type: 'string' }, status: { type: 'string', enum: ['pending', 'in_progress', 'completed'] }, activeForm: { type: 'string' } },
+            ['content', 'status', 'activeForm'],
+          ),
+        },
+      },
+      ['todos'],
+    ),
+  },
+}
+
+/** The main loop's last composed system prompt and tool names (a reload starts without them). */
+let mainSystem: string | null = null
+let mainToolNames: readonly string[] = []
+/** Main's own system prompt and tool names, asked of the engine ($.prompt.compose composes for
+ *  the session itself: its model, its tools), so a subagent's prompt is never taken for it. */
+async function loadMainPrompt($: EngineInterface) {
+  try {
+    mainSystem = (await $.prompt.compose()).sections.map(x => x.text).join('\n\n')
+  } catch {
+    mainSystem = null
+  }
+  try {
+    mainToolNames = (await $.tool.list()).map(t => t.name)
+  } catch {}
+}
+
+/** Thinking blocks of the API's own replies, by the first tool_use id they came with: the API
+ *  wants them back beside that tool_use, and the engine does not record thinking a hook streams. */
+const thinkingByTool = new Map<string, Record<string, unknown>[]>()
+function withThinking(messages: { role: string; content: Record<string, unknown>[] }[]) {
+  return messages.map(m => {
+    if (m.role !== 'assistant') return m
+    const first = m.content.find(b => b.type === 'tool_use')
+    const kept = first ? thinkingByTool.get(String(first.id)) : undefined
+    return kept ? { ...m, content: [...kept, ...m.content] } : m
+  })
+}
+/** Thinking may be on unless the turn's open tool loop lost its thinking (say, after a reload). */
+function thinkingOk(messages: { role: string; content: Record<string, unknown>[] }[]) {
+  const last = [...messages].reverse().find(m => m.role === 'assistant')
+  if (!last || !last.content.some(b => b.type === 'tool_use')) return true
+  return last.content[0]?.type === 'thinking' || last.content[0]?.type === 'redacted_thinking'
+}
+
 /** The session's model as an API model id (aliases and suffixes such as [1m] dropped). */
 const apiModelOf = (m: string) => {
   const id = m.replace(/\[.*\]$/, '')
-  const hit = MODELS.find(x => x === id || x.includes(id))
+  const hit = id ? MODELS.find(x => x === id || id.startsWith(x) || x.includes(id)) : undefined
   return hit ?? DEFAULT_MODEL
 }
+const MAIN_NOTE =
+  '[api-router] This turn runs through the Claude API with the user\'s own API key, not the subscription. ' +
+  'Only some tools are available now: Read, Write, Edit, Bash, Agent, WebFetch, WebSearch, Skill, TodoWrite. ' +
+  'Tools named elsewhere in this prompt that are not offered cannot be called on this turn.'
 const mainPrompt = (cwd: string) =>
   'You are Claude Code, continuing this conversation through the Claude API with the user\'s own API key, ' +
   'because their Claude subscription usage is used up (or they chose the API). You have the tools Read, Write, ' +
@@ -568,9 +673,15 @@ const mainPrompt = (cwd: string) =>
   'given earlier in the conversation (language, rules, style). Use absolute paths.'
 
 /** The four tools, plus a bare entry for any other tool the history names, so its calls stay valid. */
-function toolsFor(messages: { content: Record<string, unknown>[] }[]) {
+function toolsFor(messages: { content: Record<string, unknown>[] }[], main = false) {
   const have = new Set(WORKER_TOOLS.map(t => t.name))
   const extra: typeof WORKER_TOOLS = []
+  if (main)
+    for (const [name, t] of Object.entries(BUILTIN_SCHEMAS))
+      if (mainToolNames.length === 0 || mainToolNames.includes(name)) {
+        have.add(name)
+        extra.push({ name, ...t } as never)
+      }
   for (const m of messages)
     for (const b of m.content)
       if (b.type === 'tool_use' && !have.has(String(b.name))) {
@@ -984,7 +1095,7 @@ export const register: Register = (on, options) => {
     if (!worker && !main) return yield* next(e)
     const model = worker ? WORKER_MODEL : apiModelOf(e.model)
     if (main && e.index === 0) $.ui.toast('메인 대화를 API 키로 보내는 중 (구독 대신)')
-    const done = (answer: string, stopReason: 'end_turn' | 'tool_use' | 'max_tokens', toolUses: { name: string; input: unknown }[] = [], usage: TurnUsage | null = null) =>
+    const done = (answer: string, stopReason: TurnStepResult['stopReason'], toolUses: { name: string; input: unknown }[] = [], usage: TurnUsage | null = null) =>
       ({ turnId: e.turnId, index: e.index, answer, toolUses, stopReason, usage })
     const fail = function* (why: string) {
       const text = `${worker ? 'api-worker' : 'api-router'}: API 호출 실패 (${why}). 구독으로 대신 보내지 않았어요.`
@@ -994,38 +1105,68 @@ export const register: Register = (on, options) => {
     }
     const msgs = await $.session.messages(e.agentId ? { agentId: e.agentId, as: 'api' } : { as: 'api' })
     if (!Array.isArray(msgs)) return yield* fail((msgs as { deny: string }).deny)
-    const messages = workerMessages(msgs as never)
-    const system = worker ? WORKER_PROMPT : mainPrompt(await $.session.cwd())
-    let m: { content: Record<string, unknown>[]; stop_reason: string; usage: TurnUsage }
+    if (main) await loadMainPrompt($)
+    const messages = withThinking(workerMessages(msgs as never))
+    // Main speaks with the engine's own system prompt when it has been seen, with a note on top.
+    const system = worker
+      ? WORKER_PROMPT
+      : mainSystem
+        ? `${MAIN_NOTE}\n\n${mainSystem}`
+        : mainPrompt(await $.session.cwd())
+    const think = !worker && thinkingOk(messages)
+    let m: { content: Record<string, unknown>[]; stop_reason: string; usage: TurnUsage; model?: string }
+    const send = (withThink: boolean) =>
+      call($, cfg, 'POST', `${API}/messages`, {
+        model,
+        max_tokens: withThink ? 32000 : 16000,
+        ...(withThink ? { thinking: { type: 'adaptive' } } : {}),
+        system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
+        tools: toolsFor(messages, !worker),
+        // Without thinking, kept thinking blocks are dropped again.
+        messages: withThink ? messages : messages.map(x => ({ ...x, content: x.content.filter(b => b.type !== 'thinking' && b.type !== 'redacted_thinking') })),
+      }, { timeoutMs: 600_000 })
     try {
-      m = JSON.parse(
-        await call($, cfg, 'POST', `${API}/messages`, {
-          model,
-          max_tokens: 16000,
-          system: [{ type: 'text', text: system, cache_control: { type: 'ephemeral' } }],
-          tools: toolsFor(messages),
-          messages,
-        }, { timeoutMs: 600_000 }),
-      )
+      try {
+        m = JSON.parse(await send(think))
+      } catch (err) {
+        // A model or history that refuses thinking gets one try without it.
+        if (!think || !/API 400/.test(String((err as Error).message))) throw err
+        m = JSON.parse(await send(false))
+      }
     } catch (err) {
       return yield* fail(err instanceof Error ? err.message : String(err))
     }
     await addSpent($, 'ask', costOf(model, m.usage, 1))
+    const thoughts = m.content.filter(b => b.type === 'thinking' || b.type === 'redacted_thinking')
+    const firstTool = m.content.find(b => b.type === 'tool_use')
+    if (thoughts.length && firstTool) {
+      thinkingByTool.set(String(firstTool.id), thoughts)
+      if (thinkingByTool.size > 200) thinkingByTool.delete(thinkingByTool.keys().next().value!)
+    }
     const toolUses: { name: string; input: unknown }[] = []
     let answer = ''
-    for (const [index, b] of m.content.entries()) {
+    let index = 0
+    // A reply cut off by max_tokens may end in a tool call with its arguments cut: never run that one.
+    const blocks = m.content.filter((b, i, all) => !(m.stop_reason === 'max_tokens' && b.type === 'tool_use' && i === all.length - 1))
+    for (const b of blocks) {
       if (b.type === 'text') {
         answer += String(b.text)
-        yield { kind: 'text' as const, index, text: String(b.text) }
+        yield { kind: 'text' as const, index: index++, text: String(b.text) }
       } else if (b.type === 'tool_use') {
         toolUses.push({ name: String(b.name), input: b.input })
         yield { kind: 'tool' as const, index, id: String(b.id), name: String(b.name) }
-        yield { kind: 'input' as const, index, json: JSON.stringify(b.input ?? {}) }
+        yield { kind: 'input' as const, index: index++, json: JSON.stringify(b.input ?? {}) }
       }
     }
-    const stopReason = m.stop_reason === 'tool_use' ? 'tool_use' : m.stop_reason === 'max_tokens' ? 'max_tokens' : 'end_turn'
-    yield { kind: 'stop' as const, stopReason, usage: m.usage }
-    return done(answer, stopReason, toolUses, m.usage)
+    const reasons = ['end_turn', 'tool_use', 'max_tokens', 'stop_sequence', 'refusal', 'model_context_window_exceeded'] as const
+    const stopReason = (reasons as readonly string[]).includes(m.stop_reason) ? (m.stop_reason as (typeof reasons)[number]) : 'end_turn'
+    if (!answer && !toolUses.length && stopReason !== 'end_turn') {
+      answer = `api-router: API가 빈 답으로 멈췄어요 (${stopReason}).`
+      yield { kind: 'text' as const, index: index++, text: answer }
+    }
+    const usage = { ...m.usage, model: m.model ?? model }
+    yield { kind: 'stop' as const, stopReason, usage }
+    return done(answer, stopReason, toolUses, usage)
   })
 
   on('session.measure', async ($, e, next) => {
