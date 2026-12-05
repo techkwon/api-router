@@ -5,6 +5,28 @@ import { bandWidthOf, normalizeCommandArg, parseAppleLanguages, pickLang, syncPr
 // Fake key built at runtime so no source line holds a full key-shaped literal (secret scanners).
 const fakeKey = (tail = '') => 'sk-ant-' + 'test-FAKE-KEY-' + 'x'.repeat(20) + tail
 
+// An in-memory disk for $.fs: the shared ledger and any other file live in `files`; a read of a path not
+// there answers `fallback` (the key file text) when given, else fails as a missing file. Two tests' `$`
+// handed the same `files` share one ledger, as two sessions on one computer do.
+type Disk = Map<string, string>
+const ledgerFs = (on: unknown, fallback?: string, files: Disk = new Map()) => {
+  const hook = on as (name: string, fn: ($: unknown, e: never) => unknown) => void
+  const arg = (e: never) => e as unknown as { path: string; from: string; to: string; content?: unknown; data?: unknown; text?: unknown }
+  hook('fs.read', (_$, e) => {
+    const t = files.get(arg(e).path)
+    if (t !== undefined) return { value: t }
+    if (fallback !== undefined && !arg(e).path.includes('ledger.json')) return { value: fallback }
+    throw new Error('ENOENT')
+  })
+  hook('fs.write', (_$, e) => {
+    const a = arg(e)
+    files.set(a.path, String(a.content ?? a.data ?? a.text ?? ''))
+    return { value: undefined }
+  })
+  hook('fs.exists', (_$, e) => ({ value: files.has(arg(e).path) }))
+  return files
+}
+
 // Shared setup: every test runs with the Korean UI unless it says otherwise (its own
 // `options.uiLanguage` wins), so the Korean assertions below hold whatever the machine's locale.
 const test = (name: string, ...rest: readonly [TestBody] | readonly [TestOptions, TestBody]) => {
@@ -518,7 +540,7 @@ test('commands reach the API with no model turn, even with routing OFF', async (
   mock.env(on, { HOME: '/home/test' })
   const urls: string[] = []
   const bodies: string[] = []
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   on('http.fetch', (_$, e) => {
     urls.push(e.url)
     bodies.push(String((e.init as { body?: unknown } | undefined)?.body ?? ''))
@@ -538,7 +560,7 @@ test('immediate calls draw on the promo first; only the overflow lowers purchase
   mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   // Opus input is $4 per million tokens: 5M input tokens cost $20 per call.
   on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 5_000_000, output_tokens: 0 } }) } }))
   const status = async () => String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
@@ -568,7 +590,7 @@ test('after the promo expires, new spend lowers purchased credit by its full amo
   const clock = mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   // Opus input is $4 per million tokens: 5M input tokens cost $20 per call.
   on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 5_000_000, output_tokens: 0 } }) } }))
   const status = async () => String(((await $.command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
@@ -720,7 +742,7 @@ const workerSetup = ($: never, on: never, replies: object[], deadTimers = false,
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
   const hook = on as (name: string, fn: (...a: never[]) => unknown) => void
-  hook('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   hook('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'worker-1' }))
   hook('session.messages', () => ({ value: history }))
   hook('ui.status', () => ({ value: undefined }))
@@ -1134,7 +1156,7 @@ for (const [label, promoBalance, haveKey] of [
     mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
     mock.store(on, { batchSpent: 1.6, askSpent: 0.4, batchCount: 3, daily: { '2026-12-04': 2 } })
     mock.env(on, { HOME: '/home/test' })
-    if (haveKey) on('fs.read', () => ({ value: fakeKey() }))
+    ledgerFs(on, haveKey ? fakeKey() : undefined)
     await startSession($, on)
     for (const state of ['on', 'off']) {
       await $.command.run({ command: 'api-router', args: state } as never)
@@ -1300,7 +1322,7 @@ test('with uiLanguage en every /api-router command answers without Hangul; lang 
   mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test', LANG: 'ko_KR.UTF-8' })
-  on('fs.read', () => ({ value: fakeKey() }))
+  ledgerFs(on, fakeKey())
   const opened: string[] = []
   on('ui.open', ((_$: unknown, e: unknown) => { opened.push(JSON.stringify(e)); return { value: undefined } }) as never)
   on('http.fetch', (_$, e) => {
@@ -1355,7 +1377,7 @@ test('with uiLanguage en the key pane has no Hangul once a key is on file: saved
   mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: fakeKey() }))
+  ledgerFs(on, fakeKey())
   let ok = true
   on('http.fetch', () => ({ value: ok ? { status: 200, ok: true, headers: {}, text: '{}' } : { status: 401, ok: false, headers: {}, text: JSON.stringify({ error: { type: 'authentication_error', message: 'bad key' } }) } }))
   await startSession($, on)
@@ -1430,7 +1452,7 @@ test('the second api_set_balance reports actual vs estimated spend since the fir
   mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   // Opus input is $4 per million tokens: 1M input tokens cost $4 per call.
   on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 1_000_000, output_tokens: 0 } }) } }))
   const first = JSON.stringify(await callSet($, { credit: 50, promo: 40 }))
@@ -1513,7 +1535,7 @@ test('command words are case-insensitive and trimmed; free text is kept as typed
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
   const bodies: string[] = []
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   on('http.fetch', (_$, e) => {
     bodies.push(String((e.init as { body?: unknown } | undefined)?.body ?? ''))
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 10, output_tokens: 2 } }) } }
@@ -1584,7 +1606,7 @@ test('instant calls are counted per ask and per api-worker run, not per step', {
   mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: 'sk-ant-PLACEHOLDER-여기에-키-입력' }))
+  ledgerFs(on, 'sk-ant-PLACEHOLDER-여기에-키-입력')
   on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 10 } }) } }))
   on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: 'worker-1' }))
   await $.command.run({ command: 'api-router', args: 'ask haiku one' } as never)
@@ -1707,7 +1729,7 @@ test('with a saved valid key the band has no key button and the dashboard button
   mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
   mock.store(on, { batchSpent: 1.6 })
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: fakeKey() }))
+  ledgerFs(on, fakeKey())
   await startSession($, on)
   for (const surface of ['terminal', 'desktop'] as const) {
     for (const bodyColumns of [30, 60, 140]) {
@@ -1736,7 +1758,7 @@ test('when the key check fails the band shows the key button again', async ($, o
   mock.clock(on, { now: Date.parse('2026-12-04T00:00:00Z') })
   mock.store(on)
   mock.env(on, { HOME: '/home/test' })
-  on('fs.read', () => ({ value: fakeKey() }))
+  ledgerFs(on, fakeKey())
   let ok = true
   on('http.fetch', () => ({ value: ok ? { status: 200, ok: true, headers: {}, text: '{}' } : { status: 401, ok: false, headers: {}, text: JSON.stringify({ error: { type: 'authentication_error', message: 'bad key' } }) } }))
   await startSession($, on)
@@ -1756,4 +1778,93 @@ test('when the key check fails the band shows the key button again', async ($, o
   // The key card stays on the dashboard so the key can be fixed there.
   expect(await dash.find({ type: 'Button', key: 'retry' })).toBeDefined()
   await dash.unmount()
+})
+
+// ── Shared ledger (~/.claude/api-router/ledger.json) ────────────────────────────────────────────
+const LEDGER = '/home/test/.claude/api-router/ledger.json'
+const ledgerOf = (files: Disk) => JSON.parse(files.get(LEDGER) ?? '{}') as Record<string, unknown>
+const statusText = async ($: unknown) =>
+  String(((await ($ as { command: { run: (x: never) => Promise<unknown> } }).command.run({ command: 'api-router', args: 'status' } as never)) as { text?: string }).text)
+const PONG = JSON.stringify({ content: [{ type: 'text', text: 'pong' }], stop_reason: 'end_turn', usage: { input_tokens: 1000, output_tokens: 10 } })
+
+test('spend one instance records lands in the shared ledger file, and what another wrote there is shown', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const files = ledgerFs(on, fakeKey())
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: PONG } }))
+  await startSession($, on)
+  await $.command.run({ command: 'api-router', args: 'ask haiku one' } as never)
+  // This instance's spend is in the file, where a second instance (another session, a dev copy) reads it.
+  const mine = ledgerOf(files)
+  expect(mine.askCount).toBe(1)
+  expect(Number(mine.askSpent)).toBeGreaterThan(0)
+  // A second instance on the same computer writes the file; this one shows its figures, not a stale copy.
+  files.set(LEDGER, JSON.stringify({ ...mine, batchSpent: 2.5, batchCount: 4 }))
+  expect(await statusText($)).toContain('배치 지출(추정): $2.50')
+  const dash = await $.ui.mount({
+    plugin: 'api-router', surface: 'desktop', component: 'Pane',
+    props: { title: 'API 라우터', isFocused: true, bodyColumns: 90, placement: 'dock' }, requestId: 'api-router',
+  } as never)
+  expect(await drawnText(dash)).toContain('배치 4건')
+  await dash.unmount()
+})
+
+test('a missing ledger file is seeded once from this plugin\'s store; an existing one wins over the store', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on, { batchSpent: 1.6, askSpent: 0.4, batchCount: 3, askCount: 7, daily: { '2026-12-04': 2 }, lang: 'ko' })
+  mock.env(on, { HOME: '/home/test' })
+  const files = ledgerFs(on, fakeKey())
+  expect(files.has(LEDGER)).toBe(false)
+  await startSession($, on)
+  const seeded = ledgerOf(files)
+  expect(seeded.batchSpent).toBe(1.6)
+  expect(seeded.askCount).toBe(7)
+  expect(seeded.daily).toEqual({ '2026-12-04': 2 })
+  // Preferences stay in the store, not the ledger.
+  expect('lang' in seeded).toBe(false)
+  // Now the file exists: the store's (older) figures are ignored.
+  files.set(LEDGER, JSON.stringify({ batchSpent: 5, askSpent: 1, batchCount: 9, askCount: 11 }))
+  await startSession($, on)
+  expect(ledgerOf(files).batchSpent).toBe(5)
+  expect(await statusText($)).toContain('배치 지출(추정): $5.00 / 즉시 호출(추정): $1.00')
+})
+
+test('interleaved increments all land: parallel calls here and a write from another instance in between', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on)
+  mock.env(on, { HOME: '/home/test' })
+  const files = ledgerFs(on, fakeKey())
+  on('http.fetch', () => ({ value: { status: 200, ok: true, headers: {}, text: PONG } }))
+  await startSession($, on)
+  const run = $.command.run as unknown as (x: never) => Promise<unknown>
+  await Promise.all([
+    run({ command: 'api-router', args: 'ask haiku one' } as never),
+    run({ command: 'api-router', args: 'ask haiku two' } as never),
+  ])
+  const two = ledgerOf(files)
+  expect(two.askCount).toBe(2)
+  const one = Number(two.askSpent) / 2
+  // Another instance adds 3 calls and $1 to the file; the next increment here starts from that, not from memory.
+  files.set(LEDGER, JSON.stringify({ ...two, askCount: 5, askSpent: Number(two.askSpent) + 1 }))
+  await run({ command: 'api-router', args: 'ask haiku three' } as never)
+  const after = ledgerOf(files)
+  expect(after.askCount).toBe(6)
+  expect(Math.abs(Number(after.askSpent) - (one * 3 + 1)) < 1e-9).toBe(true)
+})
+
+test('a corrupt ledger file is moved aside and the router starts again from empty without crashing', { options: MINE }, async ($, on) => {
+  mock.clock(on, { now: Date.parse('2026-12-04T03:00:00Z') })
+  mock.store(on, { batchSpent: 1.6 })
+  mock.env(on, { HOME: '/home/test' })
+  const files = ledgerFs(on, fakeKey())
+  files.set(LEDGER, '{ not json')
+  await startSession($, on)
+  expect(await statusText($)).toContain('배치 지출(추정): $0.00')
+  const aside = [...files.keys()].filter(k => k.startsWith(`${LEDGER}.bad-`))
+  expect(aside.length).toBe(1)
+  expect(files.get(aside[0] ?? "")).toBe('{ not json')
+  // The store is not used again once the file existed; the new file parses.
+  expect(() => JSON.parse(files.get(LEDGER) ?? '{}')).not.toThrow()
+  expect(ledgerOf(files).batchSpent).toBeUndefined()
 })

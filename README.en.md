@@ -86,6 +86,7 @@ When API routing is on, Claude follows the `api-routing` skill and sends tasks s
 - **Amounts are estimates.** They are calculated from the token usage in responses and the official unit prices. Re-syncing with the console values from time to time resets the error to zero.
 - **Your API key is stored unencrypted.** It sits as plain text in `~/.claude/api-router/key` (Windows: `%USERPROFILE%\.claude\api-router\key`), so anything running as your user can read it. To delete it, clear it in the key pane (`/api-router key`) or remove the file. Use a **dedicated key** for this mod that you can revoke in the Console.
 - **It uses a private usage endpoint.** Per-model weekly usage (e.g., Fable) is read every 5 minutes from the private endpoint used by Claude Code's `/usage` (`api.anthropic.com/api/oauth/usage`). The mod does not see your token; it authenticates through the Claude Code engine's `authorize` feature. This endpoint is not in the official documentation, so it may change. If it does, the usage cells show "–" and automatic switching falls back to the session's own readings.
+- **Amounts are kept in one file per computer.** `~/.claude/api-router/ledger.json` (Windows: `%USERPROFILE%\.claude\api-router\ledger.json`) is shared by all sessions on that computer. Other computers keep their own; use `/api-router sync` to line them up.
 - Please use **your own API key and your own credits**. Credits can only be used by the account owner and cannot be transferred to others (Anthropic credit terms).
 - This is not an official Anthropic product.
 

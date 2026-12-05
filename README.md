@@ -84,6 +84,7 @@ API 보내기가 켜져 있으면 Claude가 `api-routing` 스킬에 따라 대�
 - **금액은 추정치입니다.** 응답의 토큰 사용량과 공식 단가로 계산합니다. 가끔 콘솔 값으로 다시 맞추면 오차가 0으로 돌아갑니다.
 - **API 키는 암호화하지 않고 저장됩니다.** `~/.claude/api-router/key` 파일(Windows: `%USERPROFILE%\.claude\api-router\key`)에 그대로 들어 있어, 내 계정으로 도는 프로그램은 누구나 읽을 수 있습니다. 지우려면 키 입력 칸(`/api-router key`)에서 지우거나 파일을 삭제하세요. 이 모드용으로 **따로 만든 키**를 쓰고, 문제가 생기면 Console에서 폐기하세요.
 - **비공개 사용량 주소를 씁니다.** 모델별 주간 사용량(예: Fable)은 Claude Code의 `/usage`가 쓰는 비공개 주소(`api.anthropic.com/api/oauth/usage`)에서 5분마다 읽습니다. 모드는 토큰을 보지 않고 Claude Code 엔진의 `authorize` 기능으로 인증합니다. 공식 문서에 없는 주소라 바뀔 수 있습니다. 바뀌면 사용량 칸은 "–"로 보이고, 자동 전환은 세션이 직접 읽은 값으로 대신 판단합니다.
+- **금액 기록은 컴퓨터마다 하나의 파일에 있습니다.** `~/.claude/api-router/ledger.json`(Windows: `%USERPROFILE%\.claude\api-router\ledger.json`)을 그 컴퓨터의 모든 세션이 함께 씁니다. 다른 컴퓨터는 자기 기록을 따로 가지므로, 맞추려면 `/api-router sync`를 쓰세요.
 - 각자 **자기 API 키와 자기 크레딧**으로 쓰세요. 크레딧은 계정 주인만 쓸 수 있고 남에게 넘길 수 없습니다(Anthropic 크레딧 약관).
 - Anthropic의 공식 제품이 아닙니다.
 

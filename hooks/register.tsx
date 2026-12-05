@@ -311,19 +311,20 @@ function gauge2(Box: Elements['Box'], a: number, b: number, width: number, color
   )
 }
 
-// The spend totals every view reads. $.store is the one source of truth (it is shared by sessions and
-// survives a hot reload); the atoms are per-session copies that only session.start fills, so a status
-// run in a session whose atoms were never loaded used to print $0.00. Read the store; a command handler
-// also refreshes the atoms (`sync`), a render hook must not write state, so it only reads.
+// The spend totals every view reads. The shared ledger file is the one source of truth (it is shared by
+// all sessions and copies on this computer); the atoms are per-session copies that only session.start
+// fills, so a status run in a session whose atoms were never loaded used to print $0.00. Read the
+// ledger; a command handler also refreshes the atoms (`sync`), a render hook must not write state, so it only reads.
 async function spendOf($: EngineInterface, sync: boolean) {
-  const n = async (key: string) => {
-    const v = Number((await $.store.get(key)) ?? 0)
+  const led = sync ? await ledgerAll($) : ledgerPeek()
+  const n = (key: string) => {
+    const v = Number(led[key] ?? 0)
     return Number.isFinite(v) ? v : 0
   }
-  const batch = await n('batchSpent')
-  const ask = await n('askSpent')
-  const batches = await n('batchCount')
-  const calls = await n('askCount')
+  const batch = n('batchSpent')
+  const ask = n('askSpent')
+  const batches = n('batchCount')
+  const calls = n('askCount')
   if (!sync) return { batch, ask, batches, calls }
   if ((await read($, batchSpent)) !== batch) await update($, batchSpent, () => batch)
   if ((await read($, askSpent)) !== ask) await update($, askSpent, () => ask)
@@ -332,9 +333,25 @@ async function spendOf($: EngineInterface, sync: boolean) {
   return { batch, ask, batches, calls }
 }
 
+// Re-reads the ledger file and brings the money atoms up to it (another session or copy may have written
+// it). Only for event paths and command handlers: a render must not call this (it writes atoms).
+async function refreshLedger($: EngineInterface) {
+  try {
+    await spendOf($, true)
+    const led = await ledgerAll($)
+    const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+    if (led.daily && typeof led.daily === 'object' && !same(await read($, daily), led.daily)) {
+      await update($, daily, () => led.daily as Record<string, number>)
+    }
+    const p = led.promoBase as PromoBase | undefined
+    if (p && Number.isFinite(p.amount) && !same(await read($, promoBase), p)) await update($, promoBase, () => p)
+    const b = led.balance as Balance | undefined
+    if (b && Number.isFinite(b.amount) && !same(await read($, balance), b)) await update($, balance, () => b)
+  } catch {}
+}
+
 async function countAsk($: EngineInterface) {
-  const count = Number((await $.store.get('askCount')) ?? 0) + 1
-  await $.store.set('askCount', count)
+  const count = await ledgerUpdate($, 'askCount', (v) => (Number.isFinite(Number(v)) ? Number(v ?? 0) : 0) + 1)
   await update($, askCount, () => count)
 }
 
@@ -358,10 +375,180 @@ type Level3 = 1 | 2 | 3
 type Delegate = 'ask' | 'auto' | 'off'
 type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 
+// The folder that holds the key file and the shared ledger: ~/.claude/api-router (Windows: %USERPROFILE%).
+async function dataDir($: EngineInterface) {
+  const home = (await $.env.get('HOME')) ?? (await $.env.get('USERPROFILE'))
+  return `${home ?? ''}/.claude/api-router`
+}
+
 async function keyPath($: EngineInterface, cfg: Cfg) {
   if (cfg.keyFile) return cfg.keyFile
-  const home = await $.env.get('HOME')
-  return `${home ?? ''}/.claude/api-router/key`
+  return `${await dataDir($)}/key`
+}
+
+// ── Shared ledger ──────────────────────────────────────────────────────────────────────────────
+// The money figures live in one file per computer, ~/.claude/api-router/ledger.json, so the installed
+// plugin, a dev copy and every session show the same amounts ($.store is keyed per plugin install).
+// Every write re-reads the file just before it changes it and replaces it atomically (tmp + rename).
+// Preferences (language, level, delegate…) stay in $.store.
+const LEDGER_KEYS = [
+  'batchSpent',
+  'askSpent',
+  'batchCount',
+  'askCount',
+  'daily',
+  'balance',
+  'promoBase',
+  'lastSync',
+  'promoBudgetOverride',
+  'promoExpiresOverride',
+  'batchModels',
+  'countedBatches',
+] as const
+type Ledger = Record<string, unknown>
+// `store`: $.fs cannot reach the folder at all (read and exists both refused), so this plugin's $.store
+// stands in for the file, read and written, rather than losing the amounts.
+type LedgerRead = { data: Ledger; exists: boolean; writable: boolean; store?: boolean }
+
+const ledgerPath = async ($: EngineInterface) => `${await dataDir($)}/ledger.json`
+
+// One chain per process: updates from this process run one after another. Other processes are covered
+// by the re-read before each write.
+let ledgerChain: Promise<unknown> = Promise.resolve()
+// The last ledger this process read or wrote. Renders read only this (a render does no I/O); every write
+// re-reads the file instead of trusting it.
+let ledgerSnap: Ledger = {}
+const ledgerPeek = (): Ledger => ledgerSnap
+
+// What this plugin's $.store holds for the ledger keys: the one-time seed of a missing ledger file.
+async function ledgerSeedFromStore($: EngineInterface): Promise<Ledger> {
+  const seed: Ledger = {}
+  for (const key of LEDGER_KEYS) {
+    try {
+      const v = await $.store.get(key)
+      if (v !== undefined && v !== null) seed[key] = v
+    } catch {}
+  }
+  return seed
+}
+
+async function ledgerWriteFile($: EngineInterface, path: string, data: Ledger) {
+  const text = `${JSON.stringify(data, null, 2)}\n`
+  // Atomic: a tmp file renamed over ledger.json. An engine without rename (or a failed one) writes in place.
+  const tmp = `${path}.tmp-${Math.random().toString(36).slice(2, 10)}`
+  try {
+    await $.fs.write(tmp, text)
+    await $.fs.rename(tmp, path)
+    return
+  } catch {
+    try {
+      await $.fs.remove(tmp)
+    } catch {}
+  }
+  await $.fs.write(path, text)
+}
+
+// Reads the ledger fresh from disk, never from a cache. A missing file reads as the $.store seed (the
+// migration, see ledgerEnsure). An unparseable one is moved aside and reads as empty. Never throws.
+async function ledgerRead($: EngineInterface): Promise<LedgerRead> {
+  let path = ''
+  try {
+    path = await ledgerPath($)
+    let raw: string | undefined
+    try {
+      raw = await $.fs.read(path)
+    } catch {
+      raw = undefined
+    }
+    if (raw === undefined) {
+      // A read that failed on a file that is there (busy, refused) must not be taken for a missing file.
+      let there = false
+      try {
+        there = await $.fs.exists(path)
+      } catch {
+        const seed = await ledgerSeedFromStore($)
+        ledgerSnap = seed
+        return { data: seed, exists: true, writable: false, store: true }
+      }
+      if (there) return { data: ledgerSnap, exists: true, writable: false }
+      const seed = await ledgerSeedFromStore($)
+      ledgerSnap = seed
+      return { data: seed, exists: false, writable: true }
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        ledgerSnap = parsed as Ledger
+        return { data: parsed as Ledger, exists: true, writable: true }
+      }
+    } catch {}
+    // Corrupt: keep it as ledger.json.bad-<time> and start again from empty.
+    const bad = `${path}.bad-${await $.clock.now()}`
+    try {
+      await $.fs.rename(path, bad)
+    } catch {
+      // No rename here: keep a copy of the text already read, then the file is overwritten from empty.
+      try {
+        await $.fs.write(bad, raw)
+      } catch {}
+    }
+    try {
+      await ledgerWriteFile($, path, {})
+    } catch {}
+    ledgerSnap = {}
+    return { data: {}, exists: true, writable: true }
+  } catch {
+    return { data: {}, exists: false, writable: false }
+  }
+}
+
+async function ledgerAll($: EngineInterface): Promise<Ledger> {
+  return (await ledgerRead($)).data
+}
+
+async function ledgerGet($: EngineInterface, key: string): Promise<unknown> {
+  return (await ledgerAll($))[key]
+}
+
+// Read-modify-write: the fresh file value goes to `fn`, the result is written back atomically and returned.
+async function ledgerUpdate<T>($: EngineInterface, key: string, fn: (current: any) => T): Promise<T> {
+  const run = async (): Promise<T> => {
+    const cur = await ledgerRead($)
+    const next = fn(cur.data[key])
+    const data = { ...cur.data, [key]: next }
+    ledgerSnap = data
+    if (cur.store) {
+      try {
+        await $.store.set(key, next)
+      } catch {}
+    } else if (cur.writable) {
+      try {
+        await ledgerWriteFile($, await ledgerPath($), data)
+      } catch {}
+    }
+    return next
+  }
+  const result = ledgerChain.then(run, run)
+  ledgerChain = result.catch(() => undefined)
+  return result
+}
+
+async function ledgerSet($: EngineInterface, key: string, value: unknown): Promise<void> {
+  await ledgerUpdate($, key, () => value)
+}
+
+// Writes the migration seed once, when ledger.json is absent: this plugin's $.store values for the ledger keys.
+async function ledgerEnsure($: EngineInterface): Promise<void> {
+  const run = async () => {
+    const cur = await ledgerRead($)
+    if (cur.exists || !cur.writable) return
+    try {
+      await ledgerWriteFile($, await ledgerPath($), cur.data)
+    } catch {}
+  }
+  const result = ledgerChain.then(run, run)
+  ledgerChain = result.catch(() => undefined)
+  await result
 }
 
 // Sets `key` only while it is unset. Newer engines answer `{ isSet }` to `{ ifVersion: 0 }`.
@@ -443,10 +630,12 @@ async function bumpThreshold($: EngineInterface, cfg: Cfg, delta: number) {
 
 // api_set_balance stores the promo total and expiry it read off the console in $.store (a mod cannot
 // write its options). The Cfg reader prefers those over the options, so the band, dashboard and status use them.
-async function applyOverrides($: EngineInterface, cfg: Cfg) {
-  const budget = await $.store.get('promoBudgetOverride')
+// `peek`: a render reads the last ledger this process saw instead of the file.
+async function applyOverrides($: EngineInterface, cfg: Cfg, peek = false) {
+  const led = peek ? ledgerPeek() : await ledgerAll($)
+  const budget = led.promoBudgetOverride
   if (typeof budget === 'number' && Number.isFinite(budget) && budget >= 0) cfg.promoBudget = budget
-  const expires = await $.store.get('promoExpiresOverride')
+  const expires = led.promoExpiresOverride
   if (typeof expires === 'string' && Number.isFinite(Date.parse(expires))) cfg.promoExpires = expires
 }
 
@@ -464,15 +653,15 @@ async function addSpent($: EngineInterface, cfg: Cfg, which: 'batch' | 'ask', am
   // Fix the promo baseline before this spend lands, so it counts against it (a hot reload skips session.start).
   await ensurePromoBase($, cfg)
   const storeKey = which === 'batch' ? 'batchSpent' : 'askSpent'
-  const total = Number((await $.store.get(storeKey)) ?? 0) + amount
-  await $.store.set(storeKey, total)
+  const total = await ledgerUpdate($, storeKey, (v) => (Number.isFinite(Number(v)) ? Number(v ?? 0) : 0) + amount)
   if (which === 'batch') await update($, batchSpent, () => total)
   else await update($, askSpent, () => total)
   const day = dayKey(await $.clock.now())
-  const days = ((await $.store.get('daily')) ?? {}) as Record<string, number>
-  const merged = { ...days, [day]: (days[day] ?? 0) + amount }
-  const kept = Object.fromEntries(Object.entries(merged).sort().slice(-30))
-  await $.store.set('daily', kept)
+  const kept = await ledgerUpdate($, 'daily', (cur) => {
+    const days = (cur && typeof cur === 'object' ? cur : {}) as Record<string, number>
+    const merged = { ...days, [day]: (days[day] ?? 0) + amount }
+    return Object.fromEntries(Object.entries(merged).sort().slice(-30)) as Record<string, number>
+  })
   await update($, daily, () => kept)
 }
 
@@ -569,8 +758,7 @@ async function submitBatch($: EngineInterface, cfg: Cfg, a: CallArgs & { items: 
     })),
   })
   const batch = JSON.parse(text)
-  const models = ((await $.store.get('batchModels')) ?? {}) as Record<string, string>
-  await $.store.set('batchModels', { ...models, [batch.id]: model })
+  await ledgerUpdate($, 'batchModels', (cur) => ({ ...((cur ?? {}) as Record<string, string>), [batch.id]: model }))
   return `Batch ${batch.id} submitted (${a.items.length} items, ${model}). Check it with api_batch_result.`
 }
 
@@ -580,7 +768,7 @@ async function batchResult($: EngineInterface, cfg: Cfg, id: string) {
     return `Batch ${id} is ${batch.processing_status}: ${JSON.stringify(batch.request_counts)}. Check again later.`
   }
   const raw = await call($, cfg, 'GET', batch.results_url)
-  const models = ((await $.store.get('batchModels')) ?? {}) as Record<string, string>
+  const models = ((await ledgerGet($, 'batchModels')) ?? {}) as Record<string, string>
   let cost = 0
   const out: string[] = []
   for (const line of raw.split('\n')) {
@@ -596,17 +784,25 @@ async function batchResult($: EngineInterface, cfg: Cfg, id: string) {
       out.push(`### ${row.custom_id}\n[${r?.type ?? 'unknown'}] ${JSON.stringify(r?.error ?? '')}`)
     }
   }
-  // Claim the batch first: only the call whose conditional write lands counts it,
-  // so two sessions or a parallel call never add the same batch twice.
+  // Claim the batch first: only the call that adds it to the shared ledger's countedBatches (re-read inside
+  // the update) counts it, so two sessions, two copies of the plugin or a parallel call never add the same
+  // batch twice. The old per-install $.store claim still counts as a claim, for batches counted before 0.3.5.
+  let fresh = false
+  await ledgerUpdate($, 'countedBatches', (cur) => {
+    const list = Array.isArray(cur) ? (cur as string[]) : []
+    if (list.includes(id)) return list
+    fresh = true
+    return [...list, id].slice(-500)
+  })
   const claimed = await claimOnce($, `counted:${id}`)
-  const legacy = ((await $.store.get('countedBatches')) ?? []) as string[]
-  if (claimed && !legacy.includes(id)) {
+  if (fresh && claimed) {
     await addSpent($, cfg, 'batch', cost)
-    const count = Number((await $.store.get('batchCount')) ?? 0) + 1
-    await $.store.set('batchCount', count)
+    const count = await ledgerUpdate($, 'batchCount', (v) => (Number.isFinite(Number(v)) ? Number(v ?? 0) : 0) + 1)
     await update($, batchCount, () => count)
-    const { [id]: _done, ...rest } = models
-    await $.store.set('batchModels', rest)
+    await ledgerUpdate($, 'batchModels', (cur) => {
+      const { [id]: _done, ...rest } = (cur ?? {}) as Record<string, string>
+      return rest
+    })
   }
   return `${out.join('\n\n')}\n\n(estimated batch cost ${usd(cost)})`
 }
@@ -1315,18 +1511,19 @@ const stands = <T extends { amount: number; at: number; src?: string }>(stored: 
 async function promoBaseOf($: EngineInterface, cfg: Cfg): Promise<PromoBase> {
   const p = await read($, promoBase)
   if (p.at !== 0 || p.amount !== 0) return p
-  // Not loaded yet (before session.start): the stored baseline, else the option.
-  const stored = (await $.store.get('promoBase')) as PromoBase | undefined
-  const fresh = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0), Number((await $.store.get('askSpent')) ?? 0))
+  // Not loaded yet (before session.start): the ledger last read, else the option. No I/O (renders call this).
+  const led = ledgerPeek()
+  const stored = led.promoBase as PromoBase | undefined
+  const fresh = defaultPromo(cfg, Number(led.batchSpent ?? 0), Number(led.askSpent ?? 0))
   return stands(stored, fresh) ? stored : fresh
 }
 // A hot reload skips session.start: fix the first promo baseline from a hook that may write,
 // so later batches come off it instead of each read starting from the current ledger.
 async function ensurePromoBase($: EngineInterface, cfg: Cfg) {
   await applyOverrides($, cfg)
-  const first = defaultPromo(cfg, Number((await $.store.get('batchSpent')) ?? 0), Number((await $.store.get('askSpent')) ?? 0))
-  if (!stands((await $.store.get('promoBase')) as PromoBase | undefined, first)) {
-    await $.store.set('promoBase', first)
+  const first = defaultPromo(cfg, Number((await ledgerGet($, 'batchSpent')) ?? 0), Number((await ledgerGet($, 'askSpent')) ?? 0))
+  if (!stands((await ledgerGet($, 'promoBase')) as PromoBase | undefined, first)) {
+    await ledgerSet($, 'promoBase', first)
     await update($, promoBase, () => first)
   }
   await markPromoExpiry($, cfg)
@@ -1341,7 +1538,7 @@ async function markPromoExpiry($: EngineInterface, cfg: Cfg, base?: PromoBase): 
   const next: PromoBase = { ...p }
   if (expired) next.spentAtExpiry = Math.max(0, promoSpent(p, await read($, batchSpent), await read($, askSpent)))
   else delete next.spentAtExpiry
-  await $.store.set('promoBase', next)
+  await ledgerSet($, 'promoBase', next)
   await update($, promoBase, () => next)
   return next
 }
@@ -1354,7 +1551,7 @@ async function creditLeft($: EngineInterface, cfg: Cfg) {
   let b = await read($, balance)
   if (b.amount === 0 && b.at === 0) {
     // Not loaded yet (before session.start): the stored baseline, else the option.
-    const stored = (await $.store.get('balance')) as Balance | undefined
+    const stored = ledgerPeek().balance as Balance | undefined
     const fresh = defaultBalance(cfg)
     b = stands(stored, fresh) ? stored : fresh
   }
@@ -1381,7 +1578,7 @@ async function recordSync($: EngineInterface, cfg: Cfg, realCredit: number, real
   const estCredit = (await creditLeft($, cfg)).left
   const estPromo = await promoLeft($, cfg, now)
   const ledger = (await read($, batchSpent)) + (await read($, askSpent))
-  const prev = (await $.store.get('lastSync')) as SyncRecord | undefined
+  const prev = (await ledgerGet($, 'lastSync')) as SyncRecord | undefined
   const real2 = realPromo ?? estPromo // a promo not read this time is taken as the estimate
   const rec: SyncRecord = {
     at: now,
@@ -1395,7 +1592,7 @@ async function recordSync($: EngineInterface, cfg: Cfg, realCredit: number, real
     spentSinceLast: prev && Number.isFinite(prev.ledger) ? Math.max(0, ledger - prev.ledger) : null,
     actualSinceLast: prev ? prev.realCredit + prev.realPromo - (realCredit + real2) : null,
   }
-  await $.store.set('lastSync', rec)
+  await ledgerSet($, 'lastSync', rec)
   return rec
 }
 function syncLine(lang: Lang, r: SyncRecord | undefined): string | null {
@@ -1423,7 +1620,7 @@ async function setBalance($: EngineInterface, cfg: Cfg, raw: string) {
   }
   const spentAt = purchasedSpent(await promoBaseOf($, cfg), await read($, batchSpent), await read($, askSpent), cfg.promoBudget > 0)
   const b: Balance = { amount, at: await $.clock.now(), spentAt }
-  await $.store.set('balance', b)
+  await ledgerSet($, 'balance', b)
   await update($, balance, () => b)
   await update($, balanceEdit, () => false)
   return true
@@ -1447,10 +1644,10 @@ async function setPromo($: EngineInterface, cfg: Cfg, raw: string) {
   const bal = await read($, balance)
   if (bal.at !== 0 || bal.amount !== 0) {
     const moved: Balance = { ...bal, spentAt: bal.spentAt + purchasedSpent(next, batch, ask, on) - purchasedSpent(old, batch, ask, on) }
-    await $.store.set('balance', moved)
+    await ledgerSet($, 'balance', moved)
     await update($, balance, () => moved)
   }
-  await $.store.set('promoBase', next)
+  await ledgerSet($, 'promoBase', next)
   await update($, promoBase, () => next)
   return true
 }
@@ -1478,11 +1675,11 @@ async function setBalances($: EngineInterface, cfg: Cfg, e: BalanceInput): Promi
   // A promo larger than the known total means the total is at least that much.
   if (total === undefined && promo !== undefined && promo > cfg.promoBudget) total = promo
   if (total !== undefined) {
-    await $.store.set('promoBudgetOverride', total)
+    await ledgerSet($, 'promoBudgetOverride', total)
     cfg.promoBudget = total
   }
   if (typeof e.promoExpires === 'string') {
-    await $.store.set('promoExpiresOverride', e.promoExpires)
+    await ledgerSet($, 'promoExpiresOverride', e.promoExpires)
     cfg.promoExpires = e.promoExpires
   }
   await ensurePromoBase($, cfg)
@@ -1518,6 +1715,7 @@ async function toggleBandItem($: EngineInterface, id: BandItem) {
 }
 
 async function openDash($: EngineInterface) {
+  await refreshLedger($)
   await $.ui.open({ id: DASH, title: tr(await read($, langAtom), 'API 라우터', 'API Router'), focus: true, closeOnEscape: true })
 }
 
@@ -1622,34 +1820,36 @@ export const register: Register = (on, options) => {
   }
 
   on('session.start', async ($, e, next) => {
+    // Migration: a missing ledger.json is seeded once from this plugin's $.store; then the file rules.
+    await ledgerEnsure($)
     await applyOverrides($, cfg)
     const { promoBudget } = cfg
     // A reload drops the timers and module variables but not this atom: clear what it left behind.
     await setWorkers($, cur => cur, true)
     tickOn = false
-    const b = Number((await $.store.get('batchSpent')) ?? 0)
-    const a = Number((await $.store.get('askSpent')) ?? 0)
+    const b = Number((await ledgerGet($, 'batchSpent')) ?? 0)
+    const a = Number((await ledgerGet($, 'askSpent')) ?? 0)
     await update($, batchSpent, () => b)
     await update($, askSpent, () => a)
-    const days = ((await $.store.get('daily')) ?? {}) as Record<string, number>
+    const days = ((await ledgerGet($, 'daily')) ?? {}) as Record<string, number>
     await update($, daily, () => days)
-    const count = Number((await $.store.get('batchCount')) ?? 0)
+    const count = Number((await ledgerGet($, 'batchCount')) ?? 0)
     await update($, batchCount, () => count)
-    const calls = Number((await $.store.get('askCount')) ?? 0)
+    const calls = Number((await ledgerGet($, 'askCount')) ?? 0)
     await update($, askCount, () => calls)
     const over = Number((await $.store.get('thresholdOverride')) ?? Number.NaN)
     if (over >= 50 && over <= 95) await update($, thresholdOverride, () => over)
-    const storedPromo = (await $.store.get('promoBase')) as PromoBase | undefined
+    const storedPromo = (await ledgerGet($, 'promoBase')) as PromoBase | undefined
     const freshPromo = defaultPromo(cfg, b, a)
     const promo = stands(storedPromo, freshPromo) ? storedPromo : freshPromo
     // Keep the baseline, so spending before a restart still counts against it.
-    if (promo !== storedPromo) await $.store.set('promoBase', promo)
+    if (promo !== storedPromo) await ledgerSet($, 'promoBase', promo)
     await update($, promoBase, () => promo)
     const marked = await markPromoExpiry($, cfg, promo)
-    const storedBalance = (await $.store.get('balance')) as Balance | undefined
+    const storedBalance = (await ledgerGet($, 'balance')) as Balance | undefined
     const freshBalance = defaultBalance(cfg, purchasedSpent(marked, b, a, promoBudget > 0))
     const seed = stands(storedBalance, freshBalance) ? storedBalance : freshBalance
-    if (seed !== storedBalance) await $.store.set('balance', seed)
+    if (seed !== storedBalance) await ledgerSet($, 'balance', seed)
     await update($, balance, () => seed)
     const stored = ((await $.store.get('bandHidden')) ?? {}) as Partial<Record<BandItem, boolean>>
     // Migrate: the dashboard button is always on, so an old list that switched it off (or kept it) loses that entry.
@@ -1786,6 +1986,7 @@ export const register: Register = (on, options) => {
   // ✅ for a few seconds and one line says what it came to. The last step's end_turn does the same
   // if this one never arrives.
   on('turn.complete', async ($, e, next) => {
+    await refreshLedger($)
     if (e.agentId) await finishWorker($, e.agentId)
     return next(e)
   })
@@ -1914,6 +2115,7 @@ export const register: Register = (on, options) => {
 
   on('session.measure', async ($, e, next) => {
     if (e.changed.includes('rateLimits')) await takeWeekly($, cfg, e.rateLimits)
+    await refreshLedger($)
     await ensurePromoBase($, cfg)
     void pullPlanUsage($)
     return next(e)
@@ -1921,6 +2123,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'api-router' }, async ($, e) => {
     const arg = normalizeCommandArg(String(e.args ?? ''))
+    await refreshLedger($)
     await applyOverrides($, cfg)
     const lang = await read($, langAtom)
     const t = (ko: string, en: string) => tr(lang, ko, en)
@@ -2039,7 +2242,7 @@ export const register: Register = (on, options) => {
     const routingNow = await isRouting($, cfg)
     const level = await routeLevelOf($, cfg)
     const mainOnApiNow = await mainOnApi($, cfg)
-    const syncText = syncLine(lang, (await $.store.get('lastSync')) as SyncRecord | undefined)
+    const syncText = syncLine(lang, (await ledgerGet($, 'lastSync')) as SyncRecord | undefined)
     return {
       text: [
         t(
@@ -2146,7 +2349,7 @@ export const register: Register = (on, options) => {
   // Status strip above the prompt: a status pill, pastel Box gauges, a routing chip, two Buttons.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    await applyOverrides($, cfg)
+    await applyOverrides($, cfg, true)
     const { promoBudget } = cfg
     const { Box, Text, Button } = $.ui.resolve(e)
     const cols = e.props.bodyColumns
@@ -2392,7 +2595,7 @@ export const register: Register = (on, options) => {
 
   // Dashboard pane: a hero card with the weekly figure, then pastel cards of Box gauges.
   on('ui.render', { component: 'Pane', requestId: DASH }, async ($, e) => {
-    await applyOverrides($, cfg)
+    await applyOverrides($, cfg, true)
     const { promoBudget } = cfg
     const { Box, Text, Button, Link, Input } = $.ui.resolve(e)
     const lang = await read($, langAtom)
