@@ -23,6 +23,8 @@ Claude Code 모드(mod)입니다. 구독 사용량(5시간·주간·모델별 �
 
 Claude Code 최신 버전 권장(오래된 버전에서는 키 삭제·sync 자동 요청 등 일부 기능이 대체 동작으로 바뀝니다)
 
+최소 Claude Code 엔진 버전은 2.1.335입니다. 그보다 오래된 CLI(예: 2.1.322)에서는 `claude plugin validate`가 `"tool.run" is not an event`로 실패합니다.
+
 셸에서 설치할 때:
 
 ```bash

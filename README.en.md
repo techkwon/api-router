@@ -25,6 +25,8 @@ Answer `y` to `Add marketplace?` and choose user (the default) as the scope.
 
 The latest Claude Code is recommended (on older versions some features, such as deleting the key and the automatic request for sync, fall back to a substitute behavior).
 
+The minimum Claude Code engine version is 2.1.335. Older CLIs (for example 2.1.322) fail `claude plugin validate` with `"tool.run" is not an event`.
+
 To install from a shell:
 
 ```bash

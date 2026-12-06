@@ -852,7 +852,7 @@ async function askOnce($: EngineInterface, cfg: Cfg, a: CallArgs & { prompt: str
 const WORKER = 'api-worker'
 const WORKER_MODEL = 'claude-sonnet-5-5'
 const WORKER_PROMPT =
-  'You are api-worker, a Claude Code subagent on the user\'s Mac. Do the task you are given with the tools ' +
+  'You are api-worker, a Claude Code subagent on the user\'s computer (Windows, macOS or Linux: check which before OS-specific commands). Do the task you are given with the tools ' +
   'Read, Write, Edit and Bash, then end with a short report of what you did and found. Use absolute paths. ' +
   'Answer in the language of the task. ' +
   'For large files, change them with several small Edit calls; never rewrite a whole large file with Write.'
@@ -899,7 +899,7 @@ const WORKER_TOOLS = [
   },
   {
     name: 'Bash',
-    description: 'Run a shell command (zsh on macOS) and return its output.',
+    description: 'Run a shell command (bash: Git Bash on Windows; zsh or bash on macOS/Linux) and return its output.',
     input_schema: {
       type: 'object',
       properties: {
@@ -1174,6 +1174,15 @@ async function loadMainPrompt($: EngineInterface) {
 /** Thinking blocks of the API's own replies, by the first tool_use id they came with: the API
  *  wants them back beside that tool_use, and the engine does not record thinking a hook streams. */
 const thinkingByTool = new Map<string, Record<string, unknown>[]>()
+
+/** Tool calls this mod streamed from an API reply (api-worker, or main on the API), by tool_use id.
+ *  Auto mode's server classifier never saw that request, so it has no verdict on them: tool.judge
+ *  puts each one to the person instead of letting it fail. Kept to the latest 500. */
+const apiToolIds = new Set<string>()
+function rememberApiTool(id: string) {
+  apiToolIds.add(id)
+  if (apiToolIds.size > 500) apiToolIds.delete(apiToolIds.values().next().value!)
+}
 function withThinking(messages: { role: string; content: Record<string, unknown>[] }[]) {
   return messages.map(m => {
     if (m.role !== 'assistant') return m
@@ -1202,7 +1211,7 @@ const MAIN_NOTE =
 const mainPrompt = (cwd: string) =>
   'You are Claude Code, continuing this conversation through the Claude API with the user\'s own API key, ' +
   'because their Claude subscription usage is used up (or they chose the API). You have the tools Read, Write, ' +
-  `Edit and Bash on the user's Mac; the working directory is ${cwd}. Other tools named in earlier turns are ` +
+  `Edit and Bash on the user's computer; the working directory is ${cwd}. Other tools named in earlier turns are ` +
   'listed so the history stays valid; prefer the four above. Keep following the instructions and context ' +
   'given earlier in the conversation (language, rules, style). Use absolute paths.'
 
@@ -2089,6 +2098,7 @@ export const register: Register = (on, options) => {
         yield { kind: 'text' as const, index: index++, text: String(b.text) }
       } else if (b.type === 'tool_use') {
         toolUses.push({ name: String(b.name), input: b.input })
+        rememberApiTool(String(b.id))
         yield { kind: 'tool' as const, index, id: String(b.id), name: String(b.name) }
         yield { kind: 'input' as const, index: index++, json: JSON.stringify(b.input ?? {}) }
       }
@@ -2111,6 +2121,23 @@ export const register: Register = (on, options) => {
     if (worker && e.agentId && stopReason === 'end_turn' && !toolUses.length) await finishWorker($, e.agentId)
     yield { kind: 'stop' as const, stopReason, usage }
     return done(answer, stopReason, toolUses, usage)
+  })
+
+  // Auto mode's server classifier judges the requests it was sent; a step answered here from the
+  // API key never went past it, so it gives no verdict ('ask') and the call would fail. Such a
+  // call goes to the person to approve instead. A verdict it did give (allow or deny) stands.
+  on('tool.judge', async ($, e, next) => {
+    const r = await next(e)
+    if (r.decision !== 'ask' || !apiToolIds.has(e.tool_use_id)) return r
+    const lang = await read($, langAtom)
+    return {
+      decision: 'ask' as const,
+      reason: tr(
+        lang,
+        'API 키로 받은 단계라 자동 모드 판정기가 판정하지 못했어요. 직접 확인해 주세요.',
+        'This step came from the API key, so the auto mode classifier gave no verdict. Please check it yourself.',
+      ),
+    }
   })
 
   on('session.measure', async ($, e, next) => {

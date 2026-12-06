@@ -11,7 +11,13 @@ const fakeKey = (tail = '') => 'sk-ant-' + 'test-FAKE-KEY-' + 'x'.repeat(20) + t
 type Disk = Map<string, string>
 const ledgerFs = (on: unknown, fallback?: string, files: Disk = new Map()) => {
   const hook = on as (name: string, fn: ($: unknown, e: never) => unknown) => void
-  const arg = (e: never) => e as unknown as { path: string; from: string; to: string; content?: unknown; data?: unknown; text?: unknown }
+  // On Windows the engine hands paths over resolved (`/home/test/x` arrives as `C:\home\test\x`):
+  // the disk keys them in the POSIX form the tests write.
+  const posix = (p: string) => (typeof p === 'string' ? p.replace(/^[A-Za-z]:(?=[\\/])/, '').replace(/\\/g, '/') : p)
+  const arg = (e: never) => {
+    const a = e as unknown as { path: string; from: string; to: string; content?: unknown; data?: unknown; text?: unknown }
+    return { ...a, path: posix(a.path), from: posix(a.from), to: posix(a.to) }
+  }
   hook('fs.read', (_$, e) => {
     const t = files.get(arg(e).path)
     if (t !== undefined) return { value: t }
@@ -24,6 +30,19 @@ const ledgerFs = (on: unknown, fallback?: string, files: Disk = new Map()) => {
     return { value: undefined }
   })
   hook('fs.exists', (_$, e) => ({ value: files.has(arg(e).path) }))
+  // Served here whole: beneath its hooks the engine would raise fs.write on `from` (empty) before the
+  // copy reads it, which this in-memory disk would take for the content.
+  hook('fs.rename', (_$, e) => {
+    const a = arg(e)
+    if (!files.has(a.from)) throw new Error('ENOENT')
+    files.set(a.to, files.get(a.from)!)
+    files.delete(a.from)
+    return { value: undefined }
+  })
+  hook('fs.remove', (_$, e) => {
+    files.delete(arg(e).path)
+    return { value: undefined }
+  })
   return files
 }
 
@@ -975,6 +994,30 @@ test('a reply cut at max_tokens is sent again with 64000 tokens and a hint, and 
   expect(JSON.stringify(w.bodies[0]!.system)).toContain('several small Edit calls')
 })
 
+// Auto mode's server classifier never saw an API-key step, so it answers 'ask' (no verdict) for its tool calls.
+for (const [verdict, id, want] of [
+  ['ask', 'tu-api', 'person'],
+  ['ask', 'tu-other', 'unchanged'],
+  ['allow', 'tu-api', 'unchanged'],
+  ['deny', 'tu-api', 'unchanged'],
+] as const) {
+  test(`tool.judge: classifier ${verdict} on ${id === 'tu-api' ? 'a call from an API step' : 'a call the subscription made'} is ${want}`, async ($, on) => {
+    const w = workerSetup($ as never, on as never, [
+      { content: [{ type: 'tool_use', id: 'tu-api', name: 'Bash', input: { command: 'node -v' } }], stop_reason: 'tool_use' },
+    ])
+    const hook = on as unknown as (name: string, fn: () => unknown) => void
+    hook('tool.judge', () => ({ decision: verdict, reason: 'classifier' }))
+    await w.spawn()
+    const r = await w.step()
+    expect(r.toolUses.length).toBe(1)
+    const judge = ($ as unknown as { tool: { judge: (x: never) => Promise<{ decision: string; reason?: string }> } }).tool.judge
+    const got = await judge({ tool: 'Bash', input: { command: 'node -v' }, tool_use_id: id, agentId: 'worker-1' } as never)
+    expect(got.decision).toBe(verdict)
+    if (want === 'person') expect(got.reason).toContain('API 키')
+    else expect(got.reason).toBe('classifier')
+  })
+}
+
 test('a reply cut at max_tokens twice returns a text answer, never an empty one', async ($, on) => {
   const w = workerSetup($ as never, on as never, [{ content: [{ type: 'tool_use', id: 'tu1', name: 'Write', input: {} }], stop_reason: 'max_tokens' }])
   await w.spawn()
@@ -1204,6 +1247,15 @@ test('with uiLanguage ko the dashboard keeps its Korean section titles and butto
   await dash.unmount()
 })
 
+// pickLang reads the JS locale (Intl's resolved locale, then navigator.language) before any env var, so a PC whose
+// JS locale is ko decides Korean whatever LANG says. The test engine freezes Intl and the hook module reads it directly,
+// so it cannot be stubbed here; the expectation follows the same source instead and stays right on every machine.
+const jsLocaleIsKorean = () => {
+  const intl = Intl.DateTimeFormat().resolvedOptions().locale
+  const nav = (globalThis as { navigator?: { language?: string } }).navigator?.language
+  return [intl, nav].some(v => /^ko([-_.@]|$)/i.test(String(v ?? '').trim()))
+}
+
 // Auto detection reads LC_ALL, LC_MESSAGES, LANG through $.env.get; mock.env answers those.
 // The machine's own time zone is the last source, so the empty-env case pins the cached OS language (en-US) to stay machine-independent.
 for (const [vars, want, store] of [
@@ -1223,7 +1275,7 @@ for (const [vars, want, store] of [
     const band = await mountBand($, 'terminal', 140)
     const txt = JSON.stringify(await band.drawn())
     await band.unmount()
-    if (want === 'ko') expect(txt).toMatch(HANGUL)
+    if (want === 'ko' || jsLocaleIsKorean()) expect(txt).toMatch(HANGUL)
     else expect(txt).not.toMatch(HANGUL)
   })
 }
